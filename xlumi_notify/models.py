@@ -75,6 +75,10 @@ class AppConfig:
     monitors: tuple[MonitorConfig, ...] = ()
     dingtalk: DingTalkConfig = field(default_factory=DingTalkConfig)
     admin_token: str | None = None
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = "group/fast"
+    bot_chat_timeout_seconds: float = 45.0
     worker_poll_seconds: float = 2.0
     monitor_check_seconds: float = 30.0
     retry_base_seconds: float = 15.0

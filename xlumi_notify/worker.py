@@ -8,6 +8,7 @@ import logging
 import threading
 from typing import Any
 
+from .bot_chat import BotChatHandler
 from .card_callback import (
     build_card_callback_response,
     build_expanded_detail_text,
@@ -68,6 +69,28 @@ class NotifyEngine:
             app_id=config.github_app_id,
             private_key_path=config.github_app_private_key_path,
             installation_id=config.github_app_installation_id,
+        )
+        self.bot_chat = BotChatHandler(
+            config=config,
+            get_status_fn=lambda limit: self.get_status_payload(limit=limit),
+            list_projects_fn=lambda category, status: self.store.list_projects(category=category, status=status),
+            upsert_project_fn=lambda data: self.store.upsert_project(
+                project_id=data["project_id"],
+                name=data["name"],
+                path=data["path"],
+                category=data["category"],
+                truth_mode=data["truth_mode"],
+                status=data["status"],
+                todo_prefix=data["todo_prefix"],
+                note=data["note"],
+                now=self.clock.now(),
+            ),
+            touch_project_fn=lambda pid, note, status: self.store.touch_project(
+                pid,
+                note=note,
+                status=status,
+                now=self.clock.now(),
+            ),
         )
 
         self._wake_event = threading.Event()
@@ -266,6 +289,20 @@ class NotifyEngine:
                 "status": "touched",
                 "project": project,
             },
+        )
+
+    def handle_bot_callback(
+        self,
+        *,
+        headers: dict[str, str],
+        raw_body: bytes,
+        background: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        """Handle DingTalk enterprise robot HTTP message callback."""
+        return self.bot_chat.handle_callback(
+            headers=headers,
+            raw_body=raw_body,
+            background=background,
         )
 
     def handle_card_callback(

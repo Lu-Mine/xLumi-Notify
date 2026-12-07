@@ -162,6 +162,17 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, resp)
             return
 
+        if route == "/bot/callback":
+            raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
+            if raw_body is None:
+                return
+            status_code, resp = self.server.engine.handle_bot_callback(
+                headers=headers,
+                raw_body=raw_body,
+            )
+            self._send_json(status_code, resp)
+            return
+
         if route == "/api/v1/events":
             raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
             if raw_body is None:
