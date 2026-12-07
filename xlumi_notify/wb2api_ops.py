@@ -562,6 +562,7 @@ class Wb2apiOps:
             if key in ("id", "state", "started_at", "finished_at", "steps")
         }
         snapshot["steps"] = [dict(step) for step in job.get("steps") or []][:MAX_REMEMBERED_STEPS]
+        snapshot["updated_at"] = self._now().isoformat(timespec="seconds")
         self._store.set_state(JOB_SNAPSHOT_KEY, json.dumps(snapshot, ensure_ascii=False), self._clock.now())
 
     # ------------------------------------------------------- 快过期积分调度
@@ -896,7 +897,11 @@ class Wb2apiOps:
         return done
 
     def _mark_stale_job(self, now: datetime) -> None:
-        """进程重启后残留的「running」快照要标成中断，否则状态会永远显示在跑。"""
+        """进程重启后残留的「running」快照要标成中断，否则状态会永远显示在跑。
+
+        判据取快照自己的 ``updated_at``（作业线程每推进一步就写一次）：活着的作业会持续
+        刷新时间戳，线程随进程一起死了才会停在原地。
+        """
         raw = self._store.get_state(JOB_SNAPSHOT_KEY)
         if not raw:
             return
@@ -906,16 +911,20 @@ class Wb2apiOps:
             return
         if not isinstance(snapshot, dict) or snapshot.get("state") != "running":
             return
-        started = _parse_local_day(snapshot.get("started_at"))
-        if started is None:
+        seen = _parse_local_day(snapshot.get("updated_at") or snapshot.get("started_at"))
+        if seen is None:
             return
-        age = (now - started.astimezone(self._tz)).total_seconds()
-        if age <= self._wb.automation_gate_wait_seconds + 600:
+        limit = max(300.0, self._wb.automation_gate_wait_seconds + 120.0)
+        age = (now - seen.astimezone(self._tz)).total_seconds()
+        if age <= limit:
             return
-        snapshot["state"] = "interrupted"
+        snapshot["state"] = (
+            "done" if all(isinstance(s, dict) and s.get("status") == "ok" for s in snapshot.get("steps") or []) else "interrupted"
+        )
         snapshot["finished_at"] = now.isoformat(timespec="seconds")
+        snapshot["updated_at"] = snapshot["finished_at"]
         self._store.set_state(JOB_SNAPSHOT_KEY, json.dumps(snapshot, ensure_ascii=False), self._clock.now())
-        logger.info("wb2api automation snapshot marked interrupted (started %s)", snapshot.get("started_at"))
+        logger.info("wb2api automation snapshot marked interrupted (last write %s)", seen.isoformat())
 
     def _require_enabled(self) -> None:
         if not self.enabled:

@@ -414,6 +414,24 @@ class TestStateIsolation(_OpsCase):
         raw = json.loads(self.store.get_state(STATE_KEY) or "{}")
         self.assertIn("pauses", raw)
 
+    def test_stale_snapshot_with_all_steps_ok_is_marked_done(self) -> None:
+        self.store.set_state(
+            JOB_SNAPSHOT_KEY,
+            json.dumps(
+                {
+                    "id": "auto-finished",
+                    "state": "running",
+                    "started_at": "2026-12-08T05:55:04+08:00",
+                    "updated_at": "2026-12-08T06:00:00+08:00",
+                    "steps": [{"name": "checkin", "status": "ok"}, {"name": "balance", "status": "ok"}],
+                }
+            ),
+            self.clock.now(),
+        )
+        self.clock.advance(hours=1)
+        self.ops.run_due()
+        self.assertEqual(self.ops.automation_status()["state"], "done")
+
     def test_stale_running_job_snapshot_is_marked_interrupted(self) -> None:
         self.store.set_state(
             JOB_SNAPSHOT_KEY,
@@ -423,7 +441,7 @@ class TestStateIsolation(_OpsCase):
                     "state": "running",
                     "started_at": "2026-12-08T05:55:04+08:00",
                     "finished_at": None,
-                    "steps": [{"name": "checkin", "status": "ok"}],
+                    "steps": [{"name": "checkin", "status": "ok"}, {"name": "balance", "status": "pending"}],
                 }
             ),
             self.clock.now(),
@@ -437,7 +455,33 @@ class TestStateIsolation(_OpsCase):
     def test_fresh_running_snapshot_is_left_alone(self) -> None:
         self.store.set_state(
             JOB_SNAPSHOT_KEY,
-            json.dumps({"id": "auto-new", "state": "running", "started_at": "2026-12-08T11:59:00+08:00", "steps": []}),
+            json.dumps(
+                {
+                    "id": "auto-new",
+                    "state": "running",
+                    "started_at": "2026-12-08T11:59:00+08:00",
+                    "updated_at": "2026-12-08T12:00:00+08:00",
+                    "steps": [],
+                }
+            ),
+            self.clock.now(),
+        )
+        self.ops.run_due()
+        self.assertEqual(self.ops.automation_status()["state"], "running")
+
+    def test_snapshot_updated_recently_is_not_flushed_by_old_start_time(self) -> None:
+        """活着的作业会持续刷新 updated_at，即使它开始得很早也不能判定中断。"""
+        self.store.set_state(
+            JOB_SNAPSHOT_KEY,
+            json.dumps(
+                {
+                    "id": "auto-long",
+                    "state": "running",
+                    "started_at": "2026-12-08T05:00:00+08:00",
+                    "updated_at": "2026-12-08T11:59:30+08:00",
+                    "steps": [],
+                }
+            ),
             self.clock.now(),
         )
         self.ops.run_due()
