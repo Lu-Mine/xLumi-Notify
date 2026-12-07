@@ -7,9 +7,9 @@
 1. **GitHub 生产站部署 (`POST /webhooks/github`)**
    - 校验 `X-Hub-Signature-256`（HMAC-SHA256 常量时间比较）。
    - 仅处理 `workflow_run.completed`，按 `config/sources.json` 白名单过滤生产仓库、对应分支（`main` / `master`）及 `.github/workflows/deploy.yml`。
-   - 部署成功和失败均生成带可点击链接（站点链接 + Actions 运行记录）的钉钉 Markdown 消息。
+   - 部署成功和失败均生成带可点击链接（站点链接 + 双端分流 Actions 运行记录，移动端支持 `/r/<token>` 原生详情页）的钉钉卡片/Markdown 消息。
    - 幂等键为 `workflow_run:<repo>:<run_id>:attempt:<run_attempt>`：GitHub 重送自动去重，同一 run 的新 attempt（手动重跑）正常触发。
-2. **Windows → LumiNAS 备份监控 (`POST /api/v1/events` + 独立看门狗)**
+2. **Windows → LumiNAS 备份与服务心跳监控 (`POST /api/v1/events` + 独立看门狗)**
    - Restic 保存快照后上报 `backup.succeeded`，出错上报 `backup.failed`；仓库内提供现成脚本 [scripts/report-backup-event.ps1](scripts/report-backup-event.ps1)（不持有钉钉凭据）。
    - 看门狗独立运行在服务端，状态持久化到 SQLite：
      - 新上线处于 `initializing` 启动宽限期（默认 42h），避免无历史记录误报。
@@ -19,9 +19,12 @@
    - 来源使用 `Authorization: Bearer <token>` 或 `X-Source-Token` 认证，按 `allowed_event_types` / `allowed_monitors` 隔离权限，业务项目不接触钉钉凭据。
    - 严格拒绝携带 `body`、`raw_log`、`otp`、`password`、`cookie` 等敏感字段或超大请求体（64KB 上限）。
 4. **先持久化再投递与钉钉适配**
-   - 所有事件与渲染后的钉钉报文先写入 SQLite WAL，再由后台 worker 按 18 条/分钟滑窗限流投递（低于钉钉自定义机器人 20 条/分钟上限）。
+   - 所有事件与渲染后的钉钉报文先写入 SQLite WAL（仅保留 `events`、`deliveries`、`delivery_attempts`、`monitors`、`card_states` 运维高频状态），再由后台 worker 按 18 条/分钟滑窗限流投递。
    - 区分可重试错误（网络异常、HTTP 5xx/429、钉钉 `errcode` `130101`/`-1`/`88`）与永久业务错误（如 `310000` 签名/关键词不匹配、`300001` token 无效）。
    - 支持普通消息与故障 `@` 区分（`DINGTALK_AT_ON_ERROR=none|all|mobiles|user_ids`），成功与恢复始终为普通消息。
+5. **Lumi 单聊机器人（零依赖 Stream 长连接）**
+   - 通过 `/v1.0/gateway/connections/open` 维持原生 WebSocket 长连接，无需额外公网回调入口即可在钉钉单聊对话。
+   - 接入 OpenAI 兼容模型与工具调用：本地直读 SQLite 查询运维与监控状态，云端复用 `DINGTALK_APP_KEY`/`SECRET` 直调钉钉 AI 表格（项目清单读写）与钉钉待办（查询/创建/完成）。
 
 ## 本地快速启动（无需真实密钥）
 
@@ -87,5 +90,3 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 5. **接入 Windows → LumiNAS 备份上报（需确认）**
    - 在 Windows 用户环境变量或私密配置中设置 `XLUMI_NOTIFY_URL` 与 `XLUMI_NOTIFY_BACKUP_TOKEN`。
    - 在 `.restic/backup-projects.ps1` 保存快照后与 catch 分支末尾调用 `report-backup-event.ps1 -BestEffort`（上报失败不影响备份本身）。
-6. **回填 [PLAN.md](PLAN.md)**
-   - 将两条链路由 `本地验通` 更新为 `线上已接` / `设备已验`，补记最后实测日期与三端结果。
