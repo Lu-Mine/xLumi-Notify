@@ -33,6 +33,7 @@ from .events import (
 from .github import parse_github_webhook, verify_github_signature
 from .models import AppConfig, IngestResult, NormalizedEvent
 from .monitor import evaluate_monitors, process_monitor_event
+from .ops_probes import OpsProbeService
 from .run_view import (
     GitHubRunClient,
     find_repo_rule,
@@ -78,10 +79,15 @@ class NotifyEngine:
             token_manager=token_manager,
             tz_offset_hours=config.display_tz_offset_hours,
         )
+        self.ops_probes = OpsProbeService(
+            config=config,
+            run_client=self.run_client,
+        )
         self.bot_chat = BotChatHandler(
             config=config,
             get_status_fn=lambda limit: self.get_status_payload(limit=limit),
             cloud_client=self.dingtalk_cloud,
+            ops_probes=self.ops_probes,
         )
 
         self._wake_event = threading.Event()

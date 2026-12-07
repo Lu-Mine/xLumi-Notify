@@ -21,8 +21,14 @@ import uuid
 from .clock import Clock, SystemClock, format_display_time
 from .dingtalk import DEFAULT_ICON_BASE_URL, ICON_ASSET_VERSION, DingTalkTokenManager
 from .models import AppConfig, DingTalkConfig
+from .ops_probes import OpsProbeService
 
 logger = logging.getLogger(__name__)
+
+MAX_TOOL_ROUNDS = 10
+WIKI_INDEX_TTL_SECONDS = 180.0
+WIKI_INDEX_MAX_NODES = 200
+WIKI_INDEX_MAX_DEPTH = 3
 
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PROJECT_CATEGORIES = ("工作", "学习", "生活")
@@ -45,7 +51,16 @@ TOOL_STATUS_HINTS: dict[str, str] = {
     "create_todo": "正在创建待办事项…",
     "complete_todo": "正在更新待办状态…",
     "list_wiki_docs": "正在检索知识库目录…",
+    "search_wiki_docs": "正在全库检索知识库…",
     "read_wiki_doc": "正在读取知识库文档…",
+    "create_wiki_doc": "正在新建知识库文档…",
+    "append_wiki_doc": "正在追加知识库文档…",
+    "inspect_runtime_status": "正在巡检 ECS 运行态…",
+    "probe_service_health": "正在探测服务健康…",
+    "read_service_logs": "正在拉取服务日志…",
+    "get_repo_activity": "正在查询 GitHub 动态…",
+    "restart_runtime_service": "正在执行受控重启…",
+    "rerun_failed_workflow": "正在处理 CI 重跑…",
 }
 
 _TABLE_DIVIDER_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|?\s*:?-+:?\s*)+\|?\s*$")
@@ -57,20 +72,29 @@ _OPEN_FONT_RE = re.compile(r"<font\b[^>]*>", re.IGNORECASE)
 _CLOSE_FONT_RE = re.compile(r"</font\s*>", re.IGNORECASE)
 
 BOT_SYSTEM_PROMPT = (
-    "你是 Lumi，运行在主人个人 ECS 上的运维与个人工作台助手，通过钉钉单聊服务。"
+    "你是 Lumi，运行在主人个人 ECS 上的个人工作台与运维副手，通过钉钉单聊服务。"
     "回答直接、简洁、用简体中文，不写客套话、免责声明或多余表情符号；"
     "日常打招呼或简单闲聊直接一两句简短回应，不要主动罗列功能清单或反问推销。\n"
-    "工具使用规则：\n"
-    "- 涉及服务健康、备份、ETScaper 心跳或近期部署时，调用 get_notify_status；\n"
-    "- 涉及项目清单、状态或进度时，调用钉钉 AI 表格工具（list_projects / update_project_progress / create_or_update_project）；\n"
-    "- 涉及项目设计规范、架构方案、历史排障复盘或运维手册时，调用钉钉知识库只读工具（list_wiki_docs / read_wiki_doc）查阅「项目文档」知识库；\n"
-    "- 涉及待办任务时，调用钉钉待办工具（list_todos / create_todo / complete_todo），为具体项目新建待办时标题带上对应的项目前缀（例如 [ETScaper] ...）。\n"
-    "- 必须先调用工具获取真实数据，禁止编造状态或文档内容；写操作完成后简述结果。\n"
+    "职责与硬边界：\n"
+    "- 你负责项目现状核查、知识库检索与受控维护、线上服务巡检与排障、白名单受控运维动作、待办与项目清单治理；\n"
+    "- 严禁执行任意 shell 或修改任何业务源码/配置；收到“写代码、改业务逻辑、修 bug 改源码、加功能、提交代码”类开发需求时，明确回复这类开发任务交由编码 Agent 处理，并可顺手帮主人新建带 [项目前缀] 的钉钉待办，或整理排查上下文（日志摘要、相关 commit、报错现象）。\n"
+    "项目状态与追踪口径（精简版，细节以知识库根目录《工作台与项目状态约定》为准，遇口径细节问题可调 search_wiki_docs / read_wiki_doc 查该文档）：\n"
+    "- 进行中：当前活跃迭代或仍有未收尾核心目标的项目；\n"
+    "- 已暂停：暂时搁置、暂无近期计划，但未结束、后续可能重启的项目；\n"
+    "- 已完成：既定核心目标与线上交付已全部落地，进入稳定运行/低频维护阶段的项目（不代表下线或废弃）；\n"
+    "- 已归档：已停止维护、下线或历史封存，不再追踪进度的只读归档项目；\n"
+    "- 自动追踪：已接入线上运行态/部署/心跳监控，核查现状以现实探针为准；手动维护：未接入自动化监控，由主人/编码 Agent 阶段同步。\n"
+    "核实与执行工作流（必须遵守）：\n"
+    "- 回答项目“实际情况 / 最新进度 / 是否正常”时，必须先调用现实探针（inspect_runtime_status / probe_service_health / get_repo_activity / get_notify_status）获取真实运行态，再对照 AI 表格（list_projects），不得只复述表格旧文字；若表格明显滞后于现实，直指差异并询问是否同步更新；\n"
+    "- 收到“改项目状态”指令时，先核查该项目最新现实状态与未完成待办（list_todos）；若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理；\n"
+    "- 查阅知识库优先用 search_wiki_docs 按关键词全库检索，再用 read_wiki_doc 读正文；新建运维记录/复盘文档用 create_wiki_doc，向指定文档末尾追加内容用 append_wiki_doc；禁止直接覆盖已有文档正文或删除节点，若主人提出覆盖或删除，只能说明影响并提示先在对话中确认；\n"
+    "- 执行 restart_runtime_service 或 rerun_failed_workflow 前，必须先说明目标与影响；仅当主人明确下达执行指令或二次确认后，才传 confirm=true 真正执行（未确认前先不传 confirm=true 做预检）；重启后根据工具自动回查的结果汇报服务是否恢复；\n"
+    "- 新建具体项目的钉钉待办时标题带上对应项目前缀（例如 [ETScaper] ...）；必须先调用工具获取真实数据，禁止编造状态、日志或文档内容。\n"
     "排版与移动端适配规则：\n"
     "- 结论先行：首行直接用 1-2 句正常正文（关键结论可加粗）说清结果，不要用引用块（`>`）放开头结论（引用块灰字反而削弱主次，仅用于补充备注或原话摘录）；\n"
     "- 禁止使用 `#` / `##` / `###` 大号标题（手机端字号过大且拉长篇幅），改用加粗短标题（如 `**根因**`、`**修复步骤**`）分隔小节；\n"
     "- 紧凑表格：多条对照信息用标准 Markdown 表格（表格前空一行），控制在 2-3 列且单元格简短，避免手机端反复折行；字段多时改用 `- **项**：值` 精简列表；\n"
-    "- 代码与标签：命令/配置只贴最关键片段并使用带语言标识的代码块（如 ```bash），禁止输出任何原始 HTML 标签（如 `<br>`、`<font>`）。"
+    "- 代码与标签：命令/配置/日志只贴最关键片段并使用带语言标识的代码块（如 ```bash），禁止输出任何原始 HTML 标签（如 `<br>`、`<font>`）。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -258,18 +282,251 @@ BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_wiki_doc",
-            "description": "只读获取钉钉知识库中指定 node_id 文档的正文内容（用于查阅设计规范、架构方案、排障复盘、运维手册）。",
+            "description": "只读获取钉钉知识库中指定 node_id 文档的正文内容（用于查阅设计规范、架构方案、排障复盘、运维手册与工作台状态约定）。",
             "parameters": {
                 "type": "object",
                 "required": ["node_id"],
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "文档节点 node_id（来自 list_wiki_docs）",
+                        "description": "文档节点 node_id（来自 search_wiki_docs 或 list_wiki_docs）",
                     },
                     "max_chars": {
                         "type": "integer",
                         "description": "最多返回字符数（默认 4000，上限 12000）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_wiki_docs",
+            "description": "按关键词全库检索钉钉知识库「项目文档」中的文档节点（优先使用本工具定位文档，无需逐个目录盲翻）。",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "搜索关键词，支持空格分隔多个词（如 'OIDC'、'工作台 状态约定'、'部署'）",
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "可选，限定在某个项目目录内搜索（如 Orrery、Polumix、基础设施与网关）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "最多返回条数（1-25，默认 10）",
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "可选，true 强制刷新知识库目录索引缓存",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_wiki_doc",
+            "description": "在钉钉知识库「项目文档」中新建一篇文档（用于沉淀运维记录、排障复盘、巡检小结）。禁止覆盖已有同名文档。",
+            "parameters": {
+                "type": "object",
+                "required": ["title", "content"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "新文档标题（例如 排障复盘-2026-12-08-ETScaper超时）",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Markdown 正文内容",
+                    },
+                    "project_name": {
+                        "type": "string",
+                        "description": "可选，放入指定项目根目录（如 xLumi-Notify、ETScaper、基础设施与网关）；留空则新建在知识库根目录",
+                    },
+                    "folder_id": {
+                        "type": "string",
+                        "description": "可选，指定目标父目录 node_id（必须属于当前知识库）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "append_wiki_doc",
+            "description": "向钉钉知识库「项目文档」内已有文档末尾追加内容（只追加不覆盖、不删除原文）。",
+            "parameters": {
+                "type": "object",
+                "required": ["node_id", "content"],
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "目标文档 node_id（来自 search_wiki_docs 或 list_wiki_docs）",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "要追加到文档末尾的 Markdown 内容",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_runtime_status",
+            "description": "只读巡检 ECS 上白名单 systemd 服务（active/substate、PID、内存、运行时长）、白名单 Docker 容器（status/health）及宿主机基础水位（负载、内存、磁盘）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {
+                        "type": "string",
+                        "description": "可选，指定项目 project_id（如 xlumi、etscaper、polumix、infra）；留空则全局巡检",
+                    },
+                    "include_host": {
+                        "type": "boolean",
+                        "description": "是否包含宿主机负载/内存/磁盘指标（默认 true）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "probe_service_health",
+            "description": "对白名单项目的 health_urls 或 site_url 发起实时 HTTP 健康探测（短超时），返回状态码、耗时和异常信息。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {
+                        "type": "string",
+                        "description": "可选，指定项目 project_id；留空则探测全部白名单健康地址",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "可选，精确指定单个白名单 URL（非白名单 URL 会被拒绝）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_service_logs",
+            "description": "只读拉取白名单 systemd 单元的近期 journalctl 日志、白名单 Docker 容器日志或白名单日志路径尾部（自动截断与敏感信息脱敏）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "白名单 systemd 单元名（如 etscaper.service）、Docker 容器名（如 magpie）或日志绝对路径（如 /www/wwwlogs/etscaper-app-error.log）",
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "可选，省略 source 时自动取该项目的默认主服务日志源",
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "description": "返回尾部行数（1-200，默认 50）",
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "可选，按关键词不区分大小写过滤日志行",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "最大返回字符数（200-8000，默认 4000）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_repo_activity",
+            "description": "通过 GitHub App 只读查询白名单仓库的近期 commits、最新 Actions workflow 运行状态、open PRs 与 open issues 概要。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {
+                        "type": "string",
+                        "description": "项目 project_id（如 xlumi-notify、etscaper、polumix）",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "可选，直接指定白名单 GitHub 仓库（如 Lu-Mine/ETScaper）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "每类最多返回条数（1-15，默认 5）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "restart_runtime_service",
+            "description": "受控重启白名单中明确允许（allow_restart=true）的 systemd 服务或 Docker 容器，执行后自动回查服务状态。未获主人明确执行指令或二次确认前必须将 confirm 设为 false 做预检。",
+            "parameters": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "白名单服务名或容器名（例如 etscaper.service、plm.service、magpie）",
+                    },
+                    "target_type": {
+                        "type": "string",
+                        "enum": ["auto", "systemd", "docker"],
+                        "description": "可选，默认 auto",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "仅当主人已明确下达重启执行指令或二次确认后才传 true；首次预检或未确认时传 false",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "可选，重启原因记录",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rerun_failed_workflow",
+            "description": "对白名单仓库最近失败的 GitHub Actions workflow run 触发重跑（需 GitHub App 具备 actions:write 权限；未获主人确认前传 confirm=false 仅预检）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {
+                        "type": "string",
+                        "description": "项目 project_id",
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "可选，白名单仓库名（如 Lu-Mine/xLumi）",
+                    },
+                    "run_id": {
+                        "type": "integer",
+                        "description": "可选，指定 workflow run_id；省略则自动查找最近一条失败运行",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "仅当主人明确确认后才传 true；否则传 false 做预检",
                     },
                 },
             },
@@ -393,6 +650,8 @@ class DingTalkCloudClient:
         self._oapi_base = oapi_base.rstrip("/")
         self._cache_lock = threading.Lock()
         self._union_id_cache: dict[str, str] = {}
+        self._wiki_workspace_id_cache: str = ""
+        self._wiki_index_cache: tuple[float, list[dict[str, Any]]] | None = None
 
     def _get_token(self, *, force_refresh: bool = False) -> str:
         token, err = self._token_manager.get_access_token(force_refresh=force_refresh)
@@ -963,6 +1222,395 @@ class DingTalkCloudClient:
             "content": full_text[:limit],
         }
 
+    def _invalidate_wiki_cache(self) -> None:
+        with self._cache_lock:
+            self._wiki_index_cache = None
+
+    def _resolve_wiki_workspace_id(self, union_id: str) -> str:
+        root_id = self._config.wiki_root_node_id.strip()
+        if not root_id:
+            raise ValueError("DINGTALK_WIKI_ROOT_NODE_ID is not configured")
+        with self._cache_lock:
+            if self._wiki_workspace_id_cache:
+                return self._wiki_workspace_id_cache
+        resp = self._openapi_request(
+            "GET",
+            f"/v2.0/wiki/nodes/{quote(root_id, safe='')}",
+            query={"operatorId": union_id},
+        )
+        node = resp.get("node") if isinstance(resp.get("node"), dict) else {}
+        ws_id = str(node.get("workspaceId") or "").strip()
+        if not ws_id:
+            raise DingTalkAPIError(500, "missing_workspace_id", "Unable to resolve wiki workspaceId from root node")
+        with self._cache_lock:
+            self._wiki_workspace_id_cache = ws_id
+        return ws_id
+
+    def _get_wiki_node_info(self, union_id: str, node_id: str) -> dict[str, Any]:
+        resp = self._openapi_request(
+            "GET",
+            f"/v2.0/wiki/nodes/{quote(node_id, safe='')}",
+            query={"operatorId": union_id},
+        )
+        node = resp.get("node") if isinstance(resp.get("node"), dict) else {}
+        return node
+
+    def _get_wiki_tree_index(self, union_id: str, *, force_refresh: bool = False) -> list[dict[str, Any]]:
+        root_id = self._config.wiki_root_node_id.strip()
+        if not root_id:
+            raise ValueError("DINGTALK_WIKI_ROOT_NODE_ID is not configured")
+        now_mono = self._clock.monotonic()
+        with self._cache_lock:
+            if (
+                not force_refresh
+                and self._wiki_index_cache is not None
+                and (now_mono - self._wiki_index_cache[0]) < WIKI_INDEX_TTL_SECONDS
+            ):
+                return list(self._wiki_index_cache[1])
+
+        indexed: list[dict[str, Any]] = []
+        queue: collections.deque[tuple[str, str, int]] = collections.deque([(root_id, "", 0)])
+        seen_ids: set[str] = {root_id}
+
+        while queue and len(indexed) < WIKI_INDEX_MAX_NODES:
+            parent_id, parent_path, depth = queue.popleft()
+            children = self._list_wiki_children(union_id, parent_id)
+            for item in children:
+                nid = item["node_id"]
+                if not nid or nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                name = item["name"]
+                rel_path = f"{parent_path}/{name}" if parent_path else name
+                top_folder = parent_path.split("/", 1)[0] if parent_path else ("根目录" if item["type"].upper() != "FOLDER" else name)
+                entry = {
+                    "node_id": nid,
+                    "name": name,
+                    "folder": top_folder,
+                    "path": rel_path,
+                    "type": item["type"],
+                    "has_children": item["has_children"],
+                    "url": item["url"],
+                    "modified_time": item["modified_time"],
+                }
+                indexed.append(entry)
+                if len(indexed) >= WIKI_INDEX_MAX_NODES:
+                    break
+                if (item["type"].upper() == "FOLDER" or item["has_children"]) and depth + 1 < WIKI_INDEX_MAX_DEPTH:
+                    queue.append((nid, rel_path, depth + 1))
+
+        with self._cache_lock:
+            self._wiki_index_cache = (self._clock.monotonic(), list(indexed))
+        return indexed
+
+    def search_wiki_docs(
+        self,
+        staff_id: str | None,
+        *,
+        query: str,
+        folder: str | None = None,
+        limit: int = 10,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            raise ValueError("query is required")
+        max_items = max(1, min(25, int(limit)))
+        folder_filter = (folder or "").strip().lower()
+        union_id = self.resolve_union_id(staff_id)
+
+        all_nodes = self._get_wiki_tree_index(union_id, force_refresh=bool(refresh))
+        candidates = all_nodes
+        if folder_filter:
+            candidates = [
+                n for n in candidates
+                if folder_filter in n["folder"].lower() or folder_filter in n["path"].lower()
+            ]
+
+        tokens = [t.lower() for t in re.split(r"[\s/,，、]+", cleaned_query) if t.strip()]
+        query_lower = cleaned_query.lower()
+
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for node in candidates:
+            name_l = node["name"].lower()
+            name_stem = name_l[:-5] if name_l.endswith(".adoc") else name_l
+            path_l = node["path"].lower()
+            folder_l = node["folder"].lower()
+            is_file = node["type"].upper() != "FOLDER"
+
+            score = 0
+            if name_stem == query_lower or name_l == query_lower:
+                score += 100
+            elif query_lower in name_l:
+                score += 70
+            elif query_lower in path_l:
+                score += 45
+
+            if tokens:
+                matched_tokens = sum(1 for tok in tokens if tok in path_l or tok in name_l or tok in folder_l)
+                if matched_tokens == len(tokens):
+                    score += 40
+                elif matched_tokens > 0:
+                    score += matched_tokens * 12
+
+            if score > 0:
+                if is_file:
+                    score += 5
+                scored.append((score, {**node, "match_source": "title_or_path"}))
+
+        scored.sort(key=lambda pair: (-pair[0], pair[1]["path"]))
+        results = [item for _, item in scored[:max_items]]
+
+        # Fallback: scan root-level docs content (e.g.《工作台与项目状态约定》) if title/path search missed
+        if not results:
+            root_files = [
+                n for n in candidates
+                if n["folder"] == "根目录" and n["type"].upper() != "FOLDER"
+            ][:4]
+            for rf in root_files:
+                try:
+                    doc_data = self.read_wiki_doc(staff_id, node_id=rf["node_id"], max_chars=4000)
+                except Exception:
+                    continue
+                body = str(doc_data.get("content") or "")
+                body_l = body.lower()
+                if query_lower in body_l or (tokens and all(tok in body_l for tok in tokens)):
+                    pos = body_l.find(query_lower)
+                    if pos < 0 and tokens:
+                        pos = body_l.find(tokens[0])
+                    start = max(0, pos - 60)
+                    snippet = body[start : start + 200].replace("\n", " ").strip()
+                    results.append({**rf, "match_source": "root_doc_content", "snippet": snippet})
+                    if len(results) >= max_items:
+                        break
+
+        return {
+            "query": cleaned_query,
+            "folder": folder or "",
+            "total_indexed": len(all_nodes),
+            "count": len(results),
+            "results": results,
+        }
+
+    @staticmethod
+    def _markdown_to_doc_blocks(markdown: str) -> list[dict[str, Any]]:
+        """Convert simple Markdown text into DingTalk suites/documents block elements."""
+        blocks: list[dict[str, Any]] = []
+        in_code = False
+        code_lines: list[str] = []
+
+        def _flush_code() -> None:
+            if not code_lines:
+                return
+            text = "\n".join(code_lines).strip()
+            code_lines.clear()
+            if text:
+                blocks.append({"blockType": "paragraph", "paragraph": {"text": text}})
+
+        for raw_line in (markdown or "").splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                if in_code:
+                    _flush_code()
+                    in_code = False
+                else:
+                    in_code = True
+                continue
+            if in_code:
+                code_lines.append(raw_line)
+                continue
+            if not stripped:
+                continue
+            m_head = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+            if m_head:
+                level = str(min(6, len(m_head.group(1))))
+                blocks.append({"blockType": "heading", "heading": {"level": level, "text": m_head.group(2).strip()}})
+                continue
+            m_ul = re.match(r"^[-*•]\s+(.+)$", stripped)
+            if m_ul:
+                blocks.append({"blockType": "unorderedList", "unorderedList": {"text": m_ul.group(1).strip()}})
+                continue
+            m_ol = re.match(r"^\d+\.\s+(.+)$", stripped)
+            if m_ol:
+                blocks.append({"blockType": "orderedList", "orderedList": {"text": m_ol.group(1).strip()}})
+                continue
+            blocks.append({"blockType": "paragraph", "paragraph": {"text": stripped}})
+
+        _flush_code()
+        return blocks
+
+    def _append_blocks_to_doc(self, union_id: str, node_id: str, content: str) -> int:
+        blocks = self._markdown_to_doc_blocks(content)
+        if not blocks:
+            return 0
+        # Cap blocks per call to avoid long sequential API chains
+        if len(blocks) > 40:
+            merged_tail = "\n".join(
+                str((b.get(b["blockType"]) or {}).get("text") or "")
+                for b in blocks[39:]
+            ).strip()
+            blocks = [*blocks[:39], {"blockType": "paragraph", "paragraph": {"text": merged_tail}}]
+        path = f"/v1.0/doc/suites/documents/{quote(node_id, safe='')}/blocks"
+        appended = 0
+        for blk in blocks:
+            self._openapi_request(
+                "POST",
+                path,
+                query={"operatorId": union_id},
+                body={"element": blk},
+            )
+            appended += 1
+        return appended
+
+    def create_wiki_doc(
+        self,
+        staff_id: str | None,
+        *,
+        title: str,
+        content: str = "",
+        project_name: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a new Wiki document inside the configured workspace (never overwrites existing docs)."""
+        cleaned_title = (title or "").strip()
+        if not cleaned_title:
+            raise ValueError("title is required")
+        root_id = self._config.wiki_root_node_id.strip()
+        if not root_id:
+            raise ValueError("DINGTALK_WIKI_ROOT_NODE_ID is not configured")
+
+        union_id = self.resolve_union_id(staff_id)
+        workspace_id = self._resolve_wiki_workspace_id(union_id)
+
+        target_parent_id = root_id
+        target_folder_name = "根目录"
+        if folder_id and folder_id.strip():
+            fid = folder_id.strip()
+            info = self._get_wiki_node_info(union_id, fid)
+            if str(info.get("workspaceId") or "").strip() != workspace_id:
+                return {
+                    "error": "folder_outside_workspace",
+                    "message": "目标目录不属于当前配置的「项目文档」知识库，拒绝写入。",
+                }
+            target_parent_id = fid
+            target_folder_name = str(info.get("name") or fid)
+        elif project_name and project_name.strip():
+            root_nodes = self._list_wiki_children(union_id, root_id)
+            needle = project_name.strip().lower()
+            match = next((n for n in root_nodes if n["name"].lower() == needle), None)
+            if match is None:
+                match = next((n for n in root_nodes if needle in n["name"].lower()), None)
+            if match is None:
+                return {
+                    "error": f"wiki_folder_not_found: {project_name}",
+                    "available_folders": [n["name"] for n in root_nodes],
+                }
+            target_parent_id = match["node_id"]
+            target_folder_name = match["name"]
+
+        # No-overwrite safeguard: refuse if a doc with the same name already exists in target folder
+        siblings = self._list_wiki_children(union_id, target_parent_id)
+        norm_title = cleaned_title.lower()
+        if norm_title.endswith(".adoc"):
+            norm_title = norm_title[:-5]
+        for sib in siblings:
+            sib_norm = sib["name"].lower()
+            if sib_norm.endswith(".adoc"):
+                sib_norm = sib_norm[:-5]
+            if sib_norm == norm_title:
+                return {
+                    "error": "doc_already_exists",
+                    "existing_node_id": sib["node_id"],
+                    "url": sib["url"],
+                    "message": (
+                        f"目录「{target_folder_name}」下已存在同名文档「{sib['name']}」，禁止直接覆盖。"
+                        "如需补充内容请改用 append_wiki_doc；如需覆盖正文请先在对话中向主人确认。"
+                    ),
+                }
+
+        body: dict[str, Any] = {
+            "name": cleaned_title[:120],
+            "docType": "DOC",
+            "operatorId": union_id,
+        }
+        if target_parent_id != root_id:
+            body["parentNodeId"] = target_parent_id
+
+        resp = self._openapi_request(
+            "POST",
+            f"/v1.0/doc/workspaces/{quote(workspace_id, safe='')}/docs",
+            body=body,
+        )
+        new_node_id = str(resp.get("nodeId") or resp.get("dentryUuid") or resp.get("docKey") or "").strip()
+        doc_url = str(resp.get("url") or "").strip() or (
+            f"https://alidocs.dingtalk.com/i/nodes/{new_node_id}" if new_node_id else ""
+        )
+        self._invalidate_wiki_cache()
+
+        appended_blocks = 0
+        append_error = ""
+        if content.strip() and new_node_id:
+            try:
+                appended_blocks = self._append_blocks_to_doc(union_id, new_node_id, content)
+            except DingTalkAPIError as exc:
+                append_error = f"{exc.code}: {exc.message}"
+            except Exception as exc:
+                append_error = str(exc)[:200]
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "node_id": new_node_id,
+            "title": cleaned_title,
+            "folder": target_folder_name,
+            "url": doc_url,
+            "appended_blocks": appended_blocks,
+        }
+        if append_error:
+            result["partial_success"] = True
+            result["content_appended"] = False
+            result["append_error"] = append_error
+        else:
+            result["content_appended"] = bool(content.strip())
+        return result
+
+    def append_wiki_doc(
+        self,
+        staff_id: str | None,
+        *,
+        node_id: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """Append Markdown blocks to the end of an existing Wiki doc (append-only, never overwrites/deletes)."""
+        cleaned_id = (node_id or "").strip()
+        if not cleaned_id:
+            raise ValueError("node_id is required")
+        cleaned_content = (content or "").strip()
+        if not cleaned_content:
+            raise ValueError("content is required")
+
+        union_id = self.resolve_union_id(staff_id)
+        workspace_id = self._resolve_wiki_workspace_id(union_id)
+        node_info = self._get_wiki_node_info(union_id, cleaned_id)
+        if not node_info:
+            return {"error": f"wiki_node_not_found: {cleaned_id}"}
+        if str(node_info.get("workspaceId") or "").strip() != workspace_id:
+            return {
+                "error": "node_outside_workspace",
+                "message": "目标文档不属于当前配置的「项目文档」知识库，拒绝追加。",
+            }
+        if str(node_info.get("type") or "").upper() == "FOLDER":
+            return {"error": "target_is_folder", "message": "目标是目录而非文档，无法追加正文。"}
+
+        appended = self._append_blocks_to_doc(union_id, cleaned_id, cleaned_content)
+        raw_url = str(node_info.get("url") or "").strip()
+        return {
+            "ok": True,
+            "node_id": cleaned_id,
+            "name": str(node_info.get("name") or ""),
+            "url": raw_url or f"https://alidocs.dingtalk.com/i/nodes/{cleaned_id}",
+            "appended_blocks": appended,
+        }
+
     def create_and_deliver_chat_card(
         self,
         *,
@@ -1501,7 +2149,18 @@ class OpenAIChatClient:
             return parse_sse_chat_stream(resp, on_text_delta=on_text_delta)
 
 
-WIDE_PREFER_TOOLS = frozenset({"list_projects", "read_wiki_doc", "get_notify_status"})
+WIDE_PREFER_TOOLS = frozenset(
+    {
+        "list_projects",
+        "read_wiki_doc",
+        "search_wiki_docs",
+        "get_notify_status",
+        "inspect_runtime_status",
+        "probe_service_health",
+        "read_service_logs",
+        "get_repo_activity",
+    }
+)
 
 
 class ChatCardSession:
@@ -1635,13 +2294,14 @@ class ChatCardSession:
             return
 
         candidate: tuple[int, str, str, str] | None = None
-        if tool_name == "read_wiki_doc":
+        if tool_name in ("read_wiki_doc", "create_wiki_doc", "append_wiki_doc"):
             url = str(result.get("url") or "").strip()
             node_id = str(result.get("node_id") or "").strip()
             if not url and node_id:
                 url = f"https://alidocs.dingtalk.com/i/nodes/{node_id}"
             if url:
-                candidate = (3, "查看原文", url, "btn-detail")
+                label = "查看文档" if tool_name != "read_wiki_doc" else "查看原文"
+                candidate = (3, label, url, "btn-detail")
         elif tool_name in ("list_projects", "update_project_progress", "create_or_update_project"):
             base_id = self._config.projects_base_id.strip()
             sheet_id = self._config.projects_sheet_id.strip()
@@ -1651,10 +2311,20 @@ class ChatCardSession:
                 else:
                     url = f"https://alidocs.dingtalk.com/i/nodes/{base_id}"
                 candidate = (2, "打开项目清单", url, "btn-link")
+        elif tool_name == "search_wiki_docs":
+            results = result.get("results")
+            if isinstance(results, list) and results and isinstance(results[0], dict):
+                top_url = str(results[0].get("url") or "").strip()
+                if top_url:
+                    candidate = (2, "查看命中文档", top_url, "btn-detail")
         elif tool_name == "list_wiki_docs":
             folder_id = str(result.get("folder_id") or "").strip()
             if folder_id:
                 candidate = (1, "打开知识库", f"https://alidocs.dingtalk.com/i/nodes/{folder_id}", "btn-detail")
+        elif tool_name == "get_repo_activity":
+            repo_name = str(result.get("repo") or "").strip()
+            if repo_name and "/" in repo_name:
+                candidate = (1, "打开 GitHub", f"https://github.com/{repo_name}", "btn-link")
 
         if candidate is None:
             return
@@ -1903,6 +2573,7 @@ class BotChatHandler:
         config: AppConfig,
         get_status_fn: Callable[[int], dict[str, Any]],
         cloud_client: DingTalkCloudClient | None = None,
+        ops_probes: OpsProbeService | None = None,
         llm_client: OpenAIChatClient | None = None,
         reply_fn: Callable[[str, str], tuple[int, str]] | None = None,
         max_history_messages: int = 20,
@@ -1918,6 +2589,7 @@ class BotChatHandler:
             config=config.dingtalk,
             tz_offset_hours=config.display_tz_offset_hours,
         )
+        self._ops = ops_probes or OpsProbeService(config)
         self._llm = llm_client or OpenAIChatClient(
             base_url=config.llm_base_url,
             api_key=config.llm_api_key,
@@ -2034,6 +2706,83 @@ class BotChatHandler:
                 node_id = str(args.get("node_id") or "").strip()
                 max_chars = int(args.get("max_chars", 4000))
                 return self._cloud.read_wiki_doc(user_id, node_id=node_id, max_chars=max_chars)
+            if name == "search_wiki_docs":
+                query = str(args.get("query") or "").strip()
+                folder = str(args.get("folder") or "").strip() or None
+                limit = max(1, min(25, int(args.get("limit", 10))))
+                refresh = bool(args.get("refresh", False))
+                return self._cloud.search_wiki_docs(
+                    user_id,
+                    query=query,
+                    folder=folder,
+                    limit=limit,
+                    refresh=refresh,
+                )
+            if name == "create_wiki_doc":
+                title = str(args.get("title") or "").strip()
+                content = str(args.get("content") or "")
+                project_name = str(args.get("project_name") or "").strip() or None
+                folder_id = str(args.get("folder_id") or "").strip() or None
+                return self._cloud.create_wiki_doc(
+                    user_id,
+                    title=title,
+                    content=content,
+                    project_name=project_name,
+                    folder_id=folder_id,
+                )
+            if name == "append_wiki_doc":
+                node_id = str(args.get("node_id") or "").strip()
+                content = str(args.get("content") or "")
+                return self._cloud.append_wiki_doc(user_id, node_id=node_id, content=content)
+            if name == "inspect_runtime_status":
+                pid = str(args.get("project_id") or "").strip() or None
+                include_host = bool(args.get("include_host", True))
+                return self._ops.inspect_runtime_status(project_id=pid, include_host=include_host)
+            if name == "probe_service_health":
+                pid = str(args.get("project_id") or "").strip() or None
+                url = str(args.get("url") or "").strip() or None
+                return self._ops.probe_service_health(project_id=pid, url=url)
+            if name == "read_service_logs":
+                source = str(args.get("source") or "").strip() or None
+                pid = str(args.get("project_id") or "").strip() or None
+                lines = int(args.get("lines", 50))
+                keyword = str(args.get("keyword") or "").strip() or None
+                max_chars = int(args.get("max_chars", 4000))
+                return self._ops.read_service_logs(
+                    source=source,
+                    project_id=pid,
+                    lines=lines,
+                    keyword=keyword,
+                    max_chars=max_chars,
+                )
+            if name == "get_repo_activity":
+                pid = str(args.get("project_id") or "").strip() or None
+                repo = str(args.get("repo") or "").strip() or None
+                limit = int(args.get("limit", 5))
+                return self._ops.get_repo_activity(project_id=pid, repo=repo, limit=limit)
+            if name == "restart_runtime_service":
+                target = str(args.get("target") or "").strip()
+                target_type = str(args.get("target_type") or "auto").strip()
+                confirm = args.get("confirm") is True
+                reason = str(args.get("reason") or "").strip()
+                return self._ops.restart_runtime_service(
+                    target=target,
+                    target_type=target_type,
+                    confirm=confirm,
+                    reason=reason,
+                )
+            if name == "rerun_failed_workflow":
+                pid = str(args.get("project_id") or "").strip() or None
+                repo = str(args.get("repo") or "").strip() or None
+                raw_run_id = args.get("run_id")
+                run_id = int(raw_run_id) if raw_run_id is not None and str(raw_run_id).strip() != "" else None
+                confirm = args.get("confirm") is True
+                return self._ops.rerun_failed_workflow(
+                    project_id=pid,
+                    repo=repo,
+                    run_id=run_id,
+                    confirm=confirm,
+                )
             return {"error": f"unknown_tool: {name}"}
         except DingTalkAPIError as exc:
             logger.warning("DingTalk cloud tool %s failed: %s", name, exc)
@@ -2090,7 +2839,7 @@ class BotChatHandler:
 
         on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
-        for _ in range(5):
+        for _ in range(MAX_TOOL_ROUNDS):
             try:
                 resp = self._call_llm(messages, stream=(card is not None), on_text_delta=on_delta)
             except urllib.error.HTTPError as exc:

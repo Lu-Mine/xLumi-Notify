@@ -24,7 +24,8 @@ from xlumi_notify.bot_chat import (
     verify_bot_callback_signature,
 )
 from xlumi_notify.clock import FakeClock
-from xlumi_notify.models import AppConfig, DingTalkConfig, SendOutcome
+from xlumi_notify.models import AppConfig, DingTalkConfig, ProjectRuntimeConfig, SendOutcome, SystemdUnitConfig
+from xlumi_notify.ops_probes import OpsProbeService
 from xlumi_notify.worker import NotifyEngine
 
 
@@ -284,6 +285,94 @@ class TestDingTalkCloudClient(unittest.TestCase):
         self.assertIn("# OIDC 排障", doc["content"])
         self.assertIn("- clientSecret 用 SHA-256 哈希", doc["content"])
         self.assertIn("1. 更新后重启 hbd.service", doc["content"])
+
+    def test_wiki_search_create_and_append_boundaries(self) -> None:
+        client, calls, _ = self._make_client(
+            [
+                # 1) search_wiki_docs builds recursive tree: root + 2 folders
+                (
+                    200,
+                    {
+                        "nodes": [
+                            {"nodeId": "doc-conv", "name": "工作台与项目状态约定.adoc", "type": "FILE", "hasChildren": False},
+                            {"nodeId": "f-orrery", "name": "Orrery", "type": "FOLDER", "hasChildren": True},
+                        ]
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "nodes": [
+                            {"nodeId": "doc-oidc", "name": "排障复盘-OIDC.adoc", "type": "FILE", "hasChildren": False},
+                        ]
+                    },
+                ),
+                # 2) root-doc content fallback when title search misses ("自动追踪")
+                (
+                    200,
+                    {
+                        "success": True,
+                        "result": {
+                            "data": [
+                                {"blockType": "paragraph", "paragraph": {"text": "自动追踪：已接入线上运行态与部署监控。"}}
+                            ]
+                        },
+                    },
+                ),
+                # 3) create_wiki_doc -> resolve workspaceId -> list root -> list Orrery siblings (duplicate check)
+                (200, {"node": {"nodeId": "wikiRoot0", "workspaceId": "ws-1", "type": "FOLDER"}}),
+                (200, {"nodes": [{"nodeId": "f-orrery", "name": "Orrery", "type": "FOLDER", "hasChildren": True}]}),
+                (200, {"nodes": [{"nodeId": "doc-oidc", "name": "排障复盘-OIDC.adoc", "type": "FILE", "hasChildren": False}]}),
+                # 4) create_wiki_doc (unique title) -> list root -> list Orrery -> POST create -> POST 2 blocks
+                (200, {"nodes": [{"nodeId": "f-orrery", "name": "Orrery", "type": "FOLDER", "hasChildren": True}]}),
+                (200, {"nodes": [{"nodeId": "doc-oidc", "name": "排障复盘-OIDC.adoc", "type": "FILE", "hasChildren": False}]}),
+                (200, {"nodeId": "doc-new-1", "url": "https://alidocs.dingtalk.com/i/nodes/doc-new-1"}),
+                (200, {"success": True}),
+                (200, {"success": True}),
+                # 5) append_wiki_doc outside workspace rejected
+                (200, {"node": {"nodeId": "doc-other", "workspaceId": "ws-other", "type": "FILE", "name": "外部文档"}}),
+                # 6) append_wiki_doc valid doc -> GET node info -> POST 1 block
+                (200, {"node": {"nodeId": "doc-new-1", "workspaceId": "ws-1", "type": "FILE", "name": "运维记录"}}),
+                (200, {"success": True}),
+            ],
+            operator_union_id="union-fixed",
+        )
+
+        # Title/path search hits across nested folder
+        hit = client.search_wiki_docs("owner1", query="OIDC")
+        self.assertEqual(hit["count"], 1)
+        self.assertEqual(hit["results"][0]["node_id"], "doc-oidc")
+        self.assertEqual(hit["results"][0]["folder"], "Orrery")
+
+        # Cached index + root doc content fallback
+        body_hit = client.search_wiki_docs("owner1", query="自动追踪")
+        self.assertEqual(body_hit["count"], 1)
+        self.assertEqual(body_hit["results"][0]["node_id"], "doc-conv")
+        self.assertEqual(body_hit["results"][0]["match_source"], "root_doc_content")
+
+        # Duplicate title rejected without overwriting
+        dup = client.create_wiki_doc("owner1", title="排障复盘-OIDC", content="新内容", project_name="Orrery")
+        self.assertEqual(dup["error"], "doc_already_exists")
+
+        # New doc creation + initial block append
+        created = client.create_wiki_doc(
+            "owner1",
+            title="运维记录-2026-12-08",
+            content="## 巡检结论\n- 服务正常",
+            project_name="Orrery",
+        )
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["node_id"], "doc-new-1")
+        self.assertEqual(created["appended_blocks"], 2)
+
+        # Append rejected for node outside configured workspace
+        outside = client.append_wiki_doc("owner1", node_id="doc-other", content="追加")
+        self.assertEqual(outside["error"], "node_outside_workspace")
+
+        # Append succeeds for doc inside workspace
+        appended = client.append_wiki_doc("owner1", node_id="doc-new-1", content="后续跟进正常")
+        self.assertTrue(appended["ok"])
+        self.assertEqual(appended["appended_blocks"], 1)
 
 
 class TestBotChat(unittest.TestCase):
@@ -1023,6 +1112,86 @@ class TestStreamingAICard(unittest.TestCase):
         self.assertIn("已清空", stream_calls[0]["body"]["content"])
         final_params = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
         self.assertEqual(final_params["flowStatus"], AI_CARD_STATUS_FINISHED)
+
+    def test_ops_tool_dispatch_and_ten_round_tool_limit(self) -> None:
+        cfg = AppConfig(
+            dingtalk=DingTalkConfig(
+                mode="mock",
+                oto_user_ids=("owner1",),
+                wiki_root_node_id="wikiRoot0",
+                operator_union_id="union-1",
+            ),
+            projects=(
+                ProjectRuntimeConfig(
+                    project_id="etscaper",
+                    name="ETScaper",
+                    github_repo="Lu-Mine/ETScaper",
+                    systemd_units=(SystemdUnitConfig(unit="etscaper.service", allow_restart=True),),
+                    health_urls=("http://127.0.0.1:8010/healthz",),
+                ),
+            ),
+        )
+        ops = OpsProbeService(
+            cfg,
+            cmd_runner=lambda argv, t: (
+                0,
+                "Id=etscaper.service\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=100\n"
+                if argv[0] == "systemctl"
+                else "log line",
+                "",
+            ),
+            http_probe_fn=lambda url, t: {"url": url, "ok": True, "status_code": 200, "latency_ms": 5, "error": ""},
+            host_metrics_fn=lambda: {"loadavg": {"1m": 0.1}},
+            docker_helper_path="/nonexistent/helper",
+        )
+
+        # Build 7 consecutive tool-calling turns (> old limit of 5, <= new limit of 10) + final reply
+        llm_turns: list[dict[str, Any]] = []
+        tool_seq = [
+            ("inspect_runtime_status", {"project_id": "etscaper"}),
+            ("probe_service_health", {"project_id": "etscaper"}),
+            ("read_service_logs", {"source": "etscaper.service", "lines": 10}),
+            ("restart_runtime_service", {"target": "etscaper.service", "confirm": False}),
+            ("inspect_runtime_status", {"project_id": "etscaper", "include_host": False}),
+            ("probe_service_health", {"url": "http://127.0.0.1:8010/healthz"}),
+            ("restart_runtime_service", {"target": "sshd.service", "confirm": True}),
+        ]
+        for idx, (tname, targs) in enumerate(tool_seq):
+            llm_turns.append(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_{idx}",
+                                        "type": "function",
+                                        "function": {"name": tname, "arguments": json.dumps(targs)},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        llm_turns.append({"choices": [{"message": {"content": "ETScaper 运行正常，已完成 7 轮巡检。"}}]})
+
+        fake_llm = _FakeLLM(llm_turns)
+        handler = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            ops_probes=ops,
+            llm_client=fake_llm,
+        )
+        reply = handler.generate_reply("owner1", "检查 ETScaper 运行态和日志")
+        self.assertIn("ETScaper 运行正常", reply)
+        self.assertEqual(len(fake_llm.calls), 8)
+        # Verify the confirm=False pre-check and non-whitelisted block tool outputs reached the LLM context
+        tool_messages = [m for m in fake_llm.calls[-1] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 7)
+        self.assertTrue(json.loads(tool_messages[3]["content"]).get("confirmation_required"))
+        self.assertIn("target_not_whitelisted", json.loads(tool_messages[6]["content"]).get("error", ""))
 
 
 if __name__ == "__main__":
