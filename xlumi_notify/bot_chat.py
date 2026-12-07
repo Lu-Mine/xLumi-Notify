@@ -1099,18 +1099,27 @@ def send_session_webhook_reply(
     reply_text: str,
     *,
     title: str = "Lumi 回复",
+    msgtype: str = "markdown",
     timeout_seconds: float = 10.0,
 ) -> tuple[int, str]:
-    """POST markdown reply to DingTalk sessionWebhook."""
+    """POST markdown or plain text reply to DingTalk sessionWebhook."""
     if not session_webhook.startswith("https://oapi.dingtalk.com/"):
         raise ValueError("Refusing to post reply to non-DingTalk sessionWebhook URL")
-    body = {
-        "msgtype": "markdown",
-        "markdown": {
-            "title": title[:60],
-            "text": reply_text[:4000],
-        },
-    }
+    if msgtype == "text":
+        body: dict[str, Any] = {
+            "msgtype": "text",
+            "text": {
+                "content": reply_text[:2000],
+            },
+        }
+    else:
+        body = {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": title[:60],
+                "text": reply_text[:4000],
+            },
+        }
     req = urllib.request.Request(
         session_webhook,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -1759,6 +1768,7 @@ class BotChatHandler:
             model=config.llm_model,
             timeout_seconds=config.bot_chat_timeout_seconds,
         )
+        self._custom_reply_fn = reply_fn is not None
         self._reply_fn = reply_fn or (lambda url, text: send_session_webhook_reply(url, text))
         self._max_history_messages = max_history_messages
         self._session_ttl_seconds = session_ttl_seconds
@@ -2018,7 +2028,14 @@ class BotChatHandler:
                 self._clear_history(sender_staff_id or "default")
                 if session_webhook:
                     try:
-                        self._reply_fn(session_webhook, "已清空当前对话上下文。")
+                        if self._custom_reply_fn:
+                            self._reply_fn(session_webhook, "已清空当前对话上下文。")
+                        else:
+                            send_session_webhook_reply(
+                                session_webhook,
+                                "已清空当前对话上下文。",
+                                msgtype="text",
+                            )
                         return
                     except Exception as exc:
                         logger.warning("Failed to send /reset reply via sessionWebhook: %s", exc)
