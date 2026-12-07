@@ -8,9 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from xlumi_notify.bot_chat import (
+    AI_CARD_STATUS_FAILED,
+    AI_CARD_STATUS_FINISHED,
+    AI_CARD_STATUS_INPUTING,
+    AI_CARD_STATUS_PROCESSING,
     BotChatHandler,
     DingTalkCloudClient,
     compute_bot_callback_signature,
+    ensure_markdown_table_blank_lines,
+    parse_sse_chat_stream,
     verify_bot_callback_signature,
 )
 from xlumi_notify.clock import FakeClock
@@ -436,6 +442,427 @@ class TestBotChat(unittest.TestCase):
                 self.assertIn("已清空", sent_replies[-1][1])
             finally:
                 engine.close()
+
+
+class _FakeStreamingLLM:
+    """Fake LLM that replays SSE byte streams (or raises errors) across tool-calling rounds."""
+
+    def __init__(self, turns: list[list[bytes] | Exception], *, clock_steps: list[float] | None = None) -> None:
+        self._turns = list(turns)
+        self._clock_steps = list(clock_steps or [])
+        self.calls: list[list[dict[str, Any]]] = []
+        self.is_configured = True
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        on_text_delta: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(list(messages))
+        turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+
+        def _wrapped_delta(piece: str, full: str) -> None:
+            if self._clock_steps:
+                self.now += self._clock_steps.pop(0)
+            if on_text_delta is not None:
+                on_text_delta(piece, full)
+
+        return parse_sse_chat_stream(turn, on_text_delta=_wrapped_delta)
+
+
+def _sse_line(payload: dict[str, Any]) -> bytes:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+class TestStreamingAICard(unittest.TestCase):
+    def test_parse_sse_tool_calls_and_text_deltas(self) -> None:
+        tool_stream = [
+            b": keep-alive\n",
+            _sse_line(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "call_a", "type": "function", "function": {"name": "list_wiki_docs", "arguments": '{"project_'}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            _sse_line(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": 'name":"Orrery"}'}},
+                                    {"index": 1, "id": "call_b", "type": "function", "function": {"name": "list_projects", "arguments": "{}"}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            b"data: [DONE]\n\n",
+        ]
+        deltas: list[str] = []
+        parsed_tc = parse_sse_chat_stream(tool_stream, on_text_delta=lambda p, _f: deltas.append(p))
+        self.assertEqual(deltas, [])
+        tcs = parsed_tc["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tcs), 2)
+        self.assertEqual(tcs[0]["id"], "call_a")
+        self.assertEqual(tcs[0]["function"]["name"], "list_wiki_docs")
+        self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"project_name": "Orrery"})
+        self.assertEqual(tcs[1]["function"]["name"], "list_projects")
+
+        text_stream = [
+            _sse_line({"choices": [{"delta": {"content": "  \n"}}]}),
+            _sse_line({"choices": [{"delta": {"content": "### 结论\n"}}]}),
+            _sse_line({"choices": [{"delta": {"content": "一切正常。"}}]}),
+            b"data: [DONE]\n",
+        ]
+        seen: list[tuple[str, str]] = []
+        parsed_txt = parse_sse_chat_stream(text_stream, on_text_delta=lambda p, f: seen.append((p, f)))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][0], "### 结论\n")
+        self.assertEqual(parsed_txt["choices"][0]["message"]["content"], "  \n### 结论\n一切正常。")
+
+    def test_ensure_markdown_table_blank_lines(self) -> None:
+        raw = "结论如下：\n| 项目 | 状态 |\n| --- | --- |\n| xLumi | 正常 |\n```md\n说明\n| a | b |\n| - | - |\n```"
+        fixed = ensure_markdown_table_blank_lines(raw)
+        self.assertIn("结论如下：\n\n| 项目 | 状态 |", fixed)
+        self.assertIn("```md\n说明\n| a | b |\n| - | - |\n```", fixed)
+
+    def test_streaming_card_throttling_tool_links_and_finalize(self) -> None:
+        recorded_http: list[dict[str, Any]] = []
+
+        def _fake_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+            timeout: float,
+        ) -> tuple[int, dict[str, Any]]:
+            recorded_http.append({"method": method, "url": url, "body": body})
+            if "/notable/bases/" in url:
+                return (
+                    200,
+                    {
+                        "hasMore": False,
+                        "records": [
+                            {
+                                "id": "rec-1",
+                                "fields": {"project_id": "orrery", "名称": "Orrery", "状态": "已暂停"},
+                            }
+                        ],
+                    },
+                )
+            if "/doc/suites/documents/doc-oidc/blocks" in url:
+                return (
+                    200,
+                    {
+                        "result": {
+                            "data": [
+                                {"blockType": "heading", "heading": {"level": "heading-1", "text": "OIDC 排障"}},
+                            ]
+                        }
+                    },
+                )
+            return (200, {"success": True})
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(
+                db_path=str(Path(td) / "notify.sqlite3"),
+                dingtalk=DingTalkConfig(
+                    mode="app_oto",
+                    app_key="app-k",
+                    app_secret="app-s",
+                    robot_code="app-k",
+                    oto_user_ids=("owner1",),
+                    chat_card_template_id="chat-tpl-001.schema",
+                    projects_base_id="base123",
+                    projects_sheet_id="sheet456",
+                    wiki_root_node_id="wikiRoot0",
+                    operator_union_id="union-1",
+                ),
+            )
+            clock = FakeClock()
+            cloud = DingTalkCloudClient(
+                cfg.dingtalk,
+                clock=clock,
+                token_manager=_FakeTokenManager(),
+                http_fn=_fake_http,
+            )
+            # Round 1: list_projects + read_wiki_doc (read_wiki_doc should win footer button priority)
+            # Round 2: 4 SSE text chunks with timestamps:
+            #   chunk 0 (+0.0s) -> initial flush (INPUTING + stream #1)
+            #   chunk 1 (+0.05s) -> throttled (skipped)
+            #   chunk 2 (+0.25s) -> flushed (stream #2)
+            #   chunk 3 (+0.05s) -> throttled, then finalized by finish() (stream #3 isFinalize=True)
+            fake_llm = _FakeStreamingLLM(
+                turns=[
+                    [
+                        _sse_line(
+                            {
+                                "choices": [
+                                    {
+                                        "delta": {
+                                            "tool_calls": [
+                                                {"index": 0, "id": "tc1", "type": "function", "function": {"name": "list_projects", "arguments": "{}"}},
+                                                {"index": 1, "id": "tc2", "type": "function", "function": {"name": "read_wiki_doc", "arguments": '{"node_id":"doc-oidc"}'}},
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        ),
+                        b"data: [DONE]\n",
+                    ],
+                    [
+                        _sse_line({"choices": [{"delta": {"content": "> 结论：OIDC 密钥不匹配。\n"}}]}),
+                        _sse_line({"choices": [{"delta": {"content": "详情：\n"}}]}),
+                        _sse_line({"choices": [{"delta": {"content": "| 项 | 值 |\n| --- | --- |\n"}}]}),
+                        _sse_line({"choices": [{"delta": {"content": "| 服务 | hbd.service |"}}]}),
+                        b"data: [DONE]\n",
+                    ],
+                ],
+                clock_steps=[0.0, 0.05, 0.25, 0.05],
+            )
+            webhook_replies: list[tuple[str, str]] = []
+            handler = BotChatHandler(
+                config=cfg,
+                get_status_fn=lambda limit: {"ok": True},
+                cloud_client=cloud,
+                llm_client=fake_llm,
+                reply_fn=lambda u, t: (webhook_replies.append((u, t)) or (200, "{}")),
+                stream_throttle_seconds=0.2,
+                stream_min_chars=80,
+                monotonic_fn=fake_llm.monotonic,
+            )
+
+            code, resp = handler.handle_stream_message(
+                {
+                    "msgId": "m-card-1",
+                    "msgtype": "text",
+                    "text": {"content": "查一下 Orrery 排障文档和项目状态"},
+                    "senderStaffId": "owner1",
+                    "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+                },
+                background=False,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(resp["ok"])
+            self.assertEqual(webhook_replies, [])
+
+            card_calls = [c for c in recorded_http if "/v1.0/card/" in c["url"]]
+            # 1) Initial createAndDeliver with PROCESSING
+            self.assertTrue(card_calls[0]["url"].endswith("/v1.0/card/instances/createAndDeliver"))
+            init_params = card_calls[0]["body"]["cardData"]["cardParamMap"]
+            self.assertEqual(card_calls[0]["body"]["cardTemplateId"], "chat-tpl-001.schema")
+            self.assertEqual(init_params["flowStatus"], AI_CARD_STATUS_PROCESSING)
+            self.assertEqual(init_params["status_text"], "正在思考…")
+
+            # 2) Tool status updates occurred during PROCESSING
+            status_updates = [
+                c["body"]["cardData"]["cardParamMap"]["status_text"]
+                for c in card_calls
+                if c["url"].endswith("/v1.0/card/instances")
+                and "status_text" in c["body"]["cardData"]["cardParamMap"]
+            ]
+            self.assertIn("正在查阅项目清单…", status_updates)
+            self.assertIn("正在读取知识库文档…", status_updates)
+
+            # 3) Transition to INPUTING happened before streaming calls
+            streaming_calls = [c for c in card_calls if c["url"].endswith("/v1.0/card/streaming")]
+            self.assertEqual(len(streaming_calls), 3)  # chunk0 + chunk2 + finalize
+            self.assertFalse(streaming_calls[0]["body"]["isFinalize"])
+            self.assertFalse(streaming_calls[1]["body"]["isFinalize"])
+            self.assertTrue(streaming_calls[2]["body"]["isFinalize"])
+            self.assertTrue(streaming_calls[2]["body"]["isFull"])
+            # Table blank line inserted cleanly
+            self.assertIn("详情：\n\n| 项 | 值 |", streaming_calls[2]["body"]["content"])
+
+            # 4) Final PUT /v1.0/card/instances sets FINISHED + wiki doc button ("查看原文")
+            final_call = card_calls[-1]
+            self.assertTrue(final_call["url"].endswith("/v1.0/card/instances"))
+            final_params = final_call["body"]["cardData"]["cardParamMap"]
+            self.assertEqual(final_params["flowStatus"], AI_CARD_STATUS_FINISHED)
+            self.assertEqual(final_params["action_text"], "查看原文")
+            self.assertEqual(final_params["action_url"], "https://alidocs.dingtalk.com/i/nodes/doc-oidc")
+            self.assertIn("btn-detail-light.png", final_params["action_icon_l"])
+            self.assertIn("btn-detail-dark.png", final_params["action_icon_d"])
+            # Ensure INPUTING update preceded first streaming call
+            inputing_idx = next(
+                i
+                for i, c in enumerate(card_calls)
+                if c["url"].endswith("/v1.0/card/instances")
+                and c["body"]["cardData"]["cardParamMap"].get("flowStatus") == AI_CARD_STATUS_INPUTING
+            )
+            first_stream_idx = next(i for i, c in enumerate(card_calls) if c["url"].endswith("/v1.0/card/streaming"))
+            self.assertLess(inputing_idx, first_stream_idx)
+
+    def test_streaming_card_ordinary_chat_hides_button_and_projects_link(self) -> None:
+        recorded_http: list[dict[str, Any]] = []
+
+        def _fake_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+            timeout: float,
+        ) -> tuple[int, dict[str, Any]]:
+            recorded_http.append({"method": method, "url": url, "body": body})
+            if "/notable/bases/" in url:
+                return (200, {"hasMore": False, "records": []})
+            return (200, {"success": True})
+
+        cfg = AppConfig(
+            dingtalk=DingTalkConfig(
+                mode="app_oto",
+                app_key="app-k",
+                app_secret="app-s",
+                oto_user_ids=("owner1",),
+                chat_card_template_id="chat-tpl-001.schema",
+                projects_base_id="base123",
+                projects_sheet_id="sheet456",
+                operator_union_id="union-1",
+            ),
+        )
+        cloud = DingTalkCloudClient(cfg.dingtalk, clock=FakeClock(), token_manager=_FakeTokenManager(), http_fn=_fake_http)
+
+        # Case A: Ordinary chat (no tools) -> action_url and action_text empty
+        llm_plain = _FakeStreamingLLM(
+            turns=[[_sse_line({"choices": [{"delta": {"content": "你好，随时待命。"}}]}), b"data: [DONE]\n"]],
+        )
+        handler = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=llm_plain,
+        )
+        handler.handle_stream_message(
+            {"msgId": "m-plain", "msgtype": "text", "text": {"content": "在吗"}, "senderStaffId": "owner1"},
+            background=False,
+        )
+        final_plain = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
+        self.assertEqual(final_plain["flowStatus"], AI_CARD_STATUS_FINISHED)
+        self.assertEqual(final_plain["action_url"], "")
+        self.assertEqual(final_plain["action_text"], "")
+
+        # Case B: Projects tool -> "打开项目清单" button with base+sheet deep link
+        recorded_http.clear()
+        llm_proj = _FakeStreamingLLM(
+            turns=[
+                [
+                    _sse_line({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "p1", "type": "function", "function": {"name": "list_projects", "arguments": "{}"}}]}}]}),
+                    b"data: [DONE]\n",
+                ],
+                [_sse_line({"choices": [{"delta": {"content": "当前无项目。"}}]}), b"data: [DONE]\n"],
+            ]
+        )
+        handler2 = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=llm_proj,
+        )
+        handler2.handle_stream_message(
+            {"msgId": "m-proj", "msgtype": "text", "text": {"content": "列出项目"}, "senderStaffId": "owner1"},
+            background=False,
+        )
+        final_proj = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
+        self.assertEqual(final_proj["action_text"], "打开项目清单")
+        self.assertEqual(
+            final_proj["action_url"],
+            "https://alidocs.dingtalk.com/i/nodes/base123?iframeQuery=entrance%3Ddata%26sheetId%3Dsheet456",
+        )
+
+    def test_streaming_card_failure_and_create_fallback(self) -> None:
+        recorded_http: list[dict[str, Any]] = []
+
+        def _fake_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+            timeout: float,
+        ) -> tuple[int, dict[str, Any]]:
+            recorded_http.append({"method": method, "url": url, "body": body})
+            return (200, {"success": True})
+
+        cfg = AppConfig(
+            dingtalk=DingTalkConfig(
+                mode="app_oto",
+                app_key="app-k",
+                app_secret="app-s",
+                oto_user_ids=("owner1",),
+                chat_card_template_id="chat-tpl-001.schema",
+                operator_union_id="union-1",
+            ),
+        )
+        cloud = DingTalkCloudClient(cfg.dingtalk, clock=FakeClock(), token_manager=_FakeTokenManager(), http_fn=_fake_http)
+
+        # Case 1: LLM raises exception -> card transitions cleanly to FAILED
+        llm_err = _FakeStreamingLLM(turns=[RuntimeError("gateway timeout")])
+        handler = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=llm_err,
+        )
+        handler.handle_stream_message(
+            {"msgId": "m-fail", "msgtype": "text", "text": {"content": "测试失败"}, "senderStaffId": "owner1"},
+            background=False,
+        )
+        fail_params = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
+        self.assertEqual(fail_params["flowStatus"], AI_CARD_STATUS_FAILED)
+        self.assertIn("gateway timeout", fail_params["error_text"])
+        self.assertEqual(fail_params["action_url"], "")
+
+        # Case 2: createAndDeliver fails -> falls back to sessionWebhook reply
+        def _fail_create_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+            timeout: float,
+        ) -> tuple[int, dict[str, Any]]:
+            return (500, {"code": "SystemError", "message": "card unavailable"})
+
+        cloud_down = DingTalkCloudClient(
+            cfg.dingtalk, clock=FakeClock(), token_manager=_FakeTokenManager(), http_fn=_fail_create_http
+        )
+        fallback_replies: list[tuple[str, str]] = []
+        llm_ok = _FakeLLM([{"choices": [{"message": {"content": "回退成功"}}]}])
+        handler_fb = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud_down,
+            llm_client=llm_ok,
+            reply_fn=lambda u, t: (fallback_replies.append((u, t)) or (200, "{}")),
+        )
+        handler_fb.handle_stream_message(
+            {
+                "msgId": "m-fb",
+                "msgtype": "text",
+                "text": {"content": "测试回退"},
+                "senderStaffId": "owner1",
+                "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=xyz",
+            },
+            background=False,
+        )
+        self.assertEqual(len(fallback_replies), 1)
+        self.assertEqual(fallback_replies[0][1], "回退成功")
 
 
 if __name__ == "__main__":

@@ -12,14 +12,14 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import urllib.error
 from urllib.parse import quote, urlencode
 import urllib.request
 import uuid
 
 from .clock import Clock, SystemClock, format_display_time
-from .dingtalk import DingTalkTokenManager
+from .dingtalk import DEFAULT_ICON_BASE_URL, ICON_ASSET_VERSION, DingTalkTokenManager
 from .models import AppConfig, DingTalkConfig
 
 logger = logging.getLogger(__name__)
@@ -30,15 +30,41 @@ VALID_TRACKING_MODES = ("自动追踪", "手动维护")
 VALID_PROJECT_STATUSES = ("进行中", "已暂停", "已完成", "已归档")
 VALID_TODO_PRIORITIES = (10, 20, 30, 40)
 
+AI_CARD_STATUS_PROCESSING = "1"
+AI_CARD_STATUS_INPUTING = "2"
+AI_CARD_STATUS_FINISHED = "3"
+AI_CARD_STATUS_EXECUTING = "4"
+AI_CARD_STATUS_FAILED = "5"
+
+TOOL_STATUS_HINTS: dict[str, str] = {
+    "get_notify_status": "正在查询监控状态…",
+    "list_projects": "正在查阅项目清单…",
+    "update_project_progress": "正在更新项目清单…",
+    "create_or_update_project": "正在更新项目清单…",
+    "list_todos": "正在查看待办列表…",
+    "create_todo": "正在创建待办事项…",
+    "complete_todo": "正在更新待办状态…",
+    "list_wiki_docs": "正在检索知识库目录…",
+    "read_wiki_doc": "正在读取知识库文档…",
+}
+
+_TABLE_DIVIDER_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|?\s*:?-+:?\s*)+\|?\s*$")
+_TABLE_ROW_RE = re.compile(r"^\s*\|?.*\|.*\|?\s*$")
+
 BOT_SYSTEM_PROMPT = (
     "你是 Lumi，运行在主人个人 ECS 上的运维与个人工作台助手，通过钉钉单聊服务。"
-    "回答要直接、简洁、用简体中文，不写客套话和免责声明。"
-    "涉及服务健康、备份、ETScaper 心跳或近期部署时，调用 get_notify_status；"
-    "涉及项目清单、状态或进度时，调用钉钉 AI 表格工具（list_projects / update_project_progress / create_or_update_project）；"
-    "涉及项目设计规范、架构方案、历史排障复盘或运维手册时，调用钉钉知识库只读工具（list_wiki_docs / read_wiki_doc）查阅「项目文档」知识库；"
-    "涉及待办任务时，调用钉钉待办工具（list_todos / create_todo / complete_todo），"
-    "为具体项目新建待办时标题带上对应的项目前缀（例如 [ETScaper] ...）。"
-    "必须先调用工具获取真实数据，禁止编造状态或文档内容；写操作完成后简述结果。"
+    "回答直接、简洁、用简体中文，不写客套话、免责声明或多余表情符号。\n"
+    "工具使用规则：\n"
+    "- 涉及服务健康、备份、ETScaper 心跳或近期部署时，调用 get_notify_status；\n"
+    "- 涉及项目清单、状态或进度时，调用钉钉 AI 表格工具（list_projects / update_project_progress / create_or_update_project）；\n"
+    "- 涉及项目设计规范、架构方案、历史排障复盘或运维手册时，调用钉钉知识库只读工具（list_wiki_docs / read_wiki_doc）查阅「项目文档」知识库；\n"
+    "- 涉及待办任务时，调用钉钉待办工具（list_todos / create_todo / complete_todo），为具体项目新建待办时标题带上对应的项目前缀（例如 [ETScaper] ...）。\n"
+    "- 必须先调用工具获取真实数据，禁止编造状态或文档内容；写操作完成后简述结果。\n"
+    "排版规则：\n"
+    "- 结论先行：先用一句精炼结论或引用块（`>`）交代核心结果，再展开必要细节；\n"
+    "- 结构清晰：按信息类型用 `###` 小节分隔，杜绝大段平铺纯文本；\n"
+    "- 表格呈现：多条项目、监控项、待办或对比信息优先使用标准 Markdown 表格（表格前留一空行），列精简清晰；\n"
+    "- 代码规范：命令、配置片段、报错日志与路径使用带语言标识的代码块（如 ```bash）或行内代码。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -806,13 +832,15 @@ class DingTalkCloudClient:
             for item in raw_nodes:
                 if not isinstance(item, dict):
                     continue
+                nid = str(item.get("nodeId") or "")
+                raw_url = str(item.get("url") or "").strip()
                 nodes.append(
                     {
-                        "node_id": str(item.get("nodeId") or ""),
+                        "node_id": nid,
                         "name": str(item.get("name") or ""),
                         "type": str(item.get("type") or ""),
                         "has_children": bool(item.get("hasChildren", False)),
-                        "url": str(item.get("url") or ""),
+                        "url": raw_url or (f"https://alidocs.dingtalk.com/i/nodes/{nid}" if nid else ""),
                         "modified_time": str(item.get("modifiedTime") or ""),
                     }
                 )
@@ -923,10 +951,93 @@ class DingTalkCloudClient:
         truncated = len(full_text) > limit
         return {
             "node_id": cleaned_id,
+            "url": f"https://alidocs.dingtalk.com/i/nodes/{cleaned_id}",
             "total_blocks": len(blocks),
             "truncated": truncated,
             "content": full_text[:limit],
         }
+
+    def create_and_deliver_chat_card(
+        self,
+        *,
+        user_id: str,
+        out_track_id: str,
+        template_id: str,
+        status_text: str = "正在思考…",
+        summary: str = "Lumi 正在回复…",
+    ) -> dict[str, Any]:
+        """Deliver an initial AI streaming chat card (flowStatus=PROCESSING) in 1-on-1 robot chat."""
+        summary_text = (summary or "Lumi 回复")[:80]
+        body = {
+            "cardTemplateId": template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {
+                    "flowStatus": AI_CARD_STATUS_PROCESSING,
+                    "status_text": status_text[:80],
+                    "content": "",
+                    "summary": summary_text,
+                    "action_text": "",
+                    "action_url": "",
+                    "action_icon_l": "",
+                    "action_icon_d": "",
+                    "error_text": "",
+                },
+            },
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
+            "imRobotOpenSpaceModel": {
+                "supportForward": True,
+                "lastMessageI18n": {
+                    "ZH_CN": summary_text,
+                },
+            },
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self._config.robot_code or self._config.app_key or "",
+            },
+        }
+        return self._openapi_request("POST", "/v1.0/card/instances/createAndDeliver", body=body)
+
+    def update_chat_card(
+        self,
+        *,
+        out_track_id: str,
+        card_params: dict[str, str],
+    ) -> dict[str, Any]:
+        """Update AI chat card parameters/flowStatus via PUT /v1.0/card/instances."""
+        body = {
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {str(k): str(v) for k, v in card_params.items()},
+            },
+            "cardUpdateOptions": {
+                "updateCardDataByKey": True,
+                "updatePrivateDataByKey": True,
+            },
+        }
+        return self._openapi_request("PUT", "/v1.0/card/instances", body=body)
+
+    def stream_chat_card(
+        self,
+        *,
+        out_track_id: str,
+        content: str,
+        is_finalize: bool = False,
+        is_error: bool = False,
+        key: str = "content",
+        guid: str | None = None,
+    ) -> dict[str, Any]:
+        """Push full-replace streaming markdown content via PUT /v1.0/card/streaming."""
+        body = {
+            "outTrackId": out_track_id,
+            "guid": guid or uuid.uuid4().hex,
+            "key": key,
+            "content": content,
+            "isFull": True,
+            "isFinalize": bool(is_finalize),
+            "isError": bool(is_error),
+        }
+        return self._openapi_request("PUT", "/v1.0/card/streaming", body=body)
 
 
 def compute_bot_callback_signature(app_secret: str, timestamp: str) -> str:
@@ -1001,8 +1112,127 @@ def send_session_webhook_reply(
         return (int(resp.status), resp.read().decode("utf-8", errors="replace"))
 
 
+def ensure_markdown_table_blank_lines(text: str) -> str:
+    """Ensure Markdown tables have a blank line before header rows so DingTalk renders them cleanly."""
+    if not text or "|" not in text:
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if not in_fence and i + 1 < len(lines):
+            next_line = lines[i + 1]
+            if (
+                _TABLE_ROW_RE.match(line)
+                and "|" in next_line
+                and _TABLE_DIVIDER_RE.match(next_line)
+                and i > 0
+                and lines[i - 1].strip() != ""
+                and not _TABLE_ROW_RE.match(lines[i - 1])
+            ):
+                out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
+def _summarize_reply(text: str, *, default: str = "Lumi 回复", max_len: int = 60) -> str:
+    """Extract a clean single-line summary for card conversation previews."""
+    for raw_line in text.splitlines():
+        cleaned = re.sub(r"^[#>*\-\s`]+", "", raw_line).strip()
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+        cleaned = cleaned.replace("**", "").replace("`", "").strip()
+        if cleaned and not set(cleaned) <= set("|-: "):
+            return cleaned[:max_len]
+    return default
+
+
+def parse_sse_chat_stream(
+    lines: Iterable[bytes | str],
+    *,
+    on_text_delta: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Parse an OpenAI-compatible SSE chat completion stream (content deltas + incremental tool_calls)."""
+    content_parts: list[str] = []
+    tool_calls_by_index: dict[int, dict[str, Any]] = {}
+    emitted_text = False
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+        line = line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            if data_str == "[DONE]":
+                break
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice0 = choices[0] if isinstance(choices[0], dict) else {}
+        delta = choice0.get("delta") if isinstance(choice0.get("delta"), dict) else {}
+
+        delta_tcs = delta.get("tool_calls")
+        if isinstance(delta_tcs, list):
+            for idx_fallback, tc in enumerate(delta_tcs):
+                if not isinstance(tc, dict):
+                    continue
+                idx = tc.get("index")
+                if not isinstance(idx, int):
+                    idx = idx_fallback
+                slot = tool_calls_by_index.get(idx)
+                if slot is None:
+                    slot = {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    }
+                    tool_calls_by_index[idx] = slot
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                if tc.get("type"):
+                    slot["type"] = str(tc["type"])
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    if fn.get("name"):
+                        slot["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += str(fn["arguments"])
+
+        piece = delta.get("content")
+        if isinstance(piece, str) and piece:
+            content_parts.append(piece)
+            if on_text_delta is not None and not tool_calls_by_index:
+                full_so_far = "".join(content_parts)
+                if emitted_text or full_so_far.strip():
+                    emitted_text = True
+                    on_text_delta(piece, full_so_far)
+
+    assembled_tool_calls = [tool_calls_by_index[k] for k in sorted(tool_calls_by_index)]
+    msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    if assembled_tool_calls:
+        msg["tool_calls"] = assembled_tool_calls
+    return {"choices": [{"message": msg}]}
+
+
 class OpenAIChatClient:
-    """Minimal stdlib OpenAI-compatible Chat Completions client with tool calling."""
+    """Minimal stdlib OpenAI-compatible Chat Completions client with tool calling and SSE streaming."""
 
     def __init__(
         self,
@@ -1021,11 +1251,13 @@ class OpenAIChatClient:
     def is_configured(self) -> bool:
         return bool(self.base_url and self.api_key and self.model)
 
-    def complete(
+    def _build_request(
         self,
         messages: list[dict[str, Any]],
+        *,
         tools: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
+        stream: bool = False,
+    ) -> urllib.request.Request:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -1034,22 +1266,271 @@ class OpenAIChatClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if stream:
+            payload["stream"] = True
 
-        req = urllib.request.Request(
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        if stream:
+            headers["Accept"] = "text/event-stream"
+
+        return urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
+            headers=headers,
             method="POST",
         )
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        req = self._build_request(messages, tools=tools, stream=False)
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        on_text_delta: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Stream a chat completion via SSE, assembling tool_calls and forwarding text deltas."""
+        req = self._build_request(messages, tools=tools, stream=True)
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "application/json" in ctype and "text/event-stream" not in ctype:
+                parsed = json.loads(resp.read().decode("utf-8"))
+                choices = parsed.get("choices") if isinstance(parsed, dict) else None
+                if on_text_delta is not None and isinstance(choices, list) and choices:
+                    msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+                    if isinstance(msg, dict) and not msg.get("tool_calls"):
+                        text = str(msg.get("content") or "")
+                        if text.strip():
+                            on_text_delta(text, text)
+                return parsed if isinstance(parsed, dict) else {"choices": []}
+            return parse_sse_chat_stream(resp, on_text_delta=on_text_delta)
+
+
+class ChatCardSession:
+    """Manages a single DingTalk AI streaming chat card lifecycle with throttled updates."""
+
+    def __init__(
+        self,
+        *,
+        cloud: DingTalkCloudClient,
+        config: DingTalkConfig,
+        user_id: str,
+        template_id: str,
+        throttle_seconds: float = 0.2,
+        min_chars: int = 80,
+        monotonic_fn: Callable[[], float] | None = None,
+        icon_base_url: str = DEFAULT_ICON_BASE_URL,
+    ) -> None:
+        self._cloud = cloud
+        self._config = config
+        self._user_id = user_id
+        self._template_id = template_id
+        self._throttle_seconds = max(0.0, throttle_seconds)
+        self._min_chars = max(1, min_chars)
+        self._monotonic = monotonic_fn or time.monotonic
+        self._icon_base_url = icon_base_url.rstrip("/")
+
+        self.out_track_id = f"lumi-chat-{uuid.uuid4().hex[:20]}"
+        self.started = False
+        self.flow_status = AI_CARD_STATUS_PROCESSING
+        self.has_streamed = False
+        self._last_status_text = "正在思考…"
+        self._last_flush_ts = 0.0
+        self._last_sent_text = ""
+        # (priority, label, url, icon_key)
+        self._action: tuple[int, str, str, str] | None = None
+
+    def start(self, status_text: str = "正在思考…") -> None:
+        self._last_status_text = status_text
+        self._cloud.create_and_deliver_chat_card(
+            user_id=self._user_id,
+            out_track_id=self.out_track_id,
+            template_id=self._template_id,
+            status_text=status_text,
+            summary="Lumi 正在回复…",
+        )
+        self.started = True
+        self.flow_status = AI_CARD_STATUS_PROCESSING
+
+    def set_status(self, status_text: str) -> None:
+        if not self.started or self.flow_status != AI_CARD_STATUS_PROCESSING:
+            return
+        cleaned = status_text.strip()
+        if not cleaned or cleaned == self._last_status_text:
+            return
+        self._last_status_text = cleaned
+        try:
+            self._cloud.update_chat_card(
+                out_track_id=self.out_track_id,
+                card_params={
+                    "flowStatus": AI_CARD_STATUS_PROCESSING,
+                    "status_text": cleaned[:80],
+                },
+            )
+        except Exception as exc:
+            logger.warning("Failed to update chat card status (%s): %s", self.out_track_id, exc)
+
+    def record_tool_action(self, tool_name: str, result: dict[str, Any]) -> None:
+        """Record at most one restrained link button when AI Table or Wiki was actually accessed."""
+        if not isinstance(result, dict) or result.get("error"):
+            return
+
+        candidate: tuple[int, str, str, str] | None = None
+        if tool_name == "read_wiki_doc":
+            url = str(result.get("url") or "").strip()
+            node_id = str(result.get("node_id") or "").strip()
+            if not url and node_id:
+                url = f"https://alidocs.dingtalk.com/i/nodes/{node_id}"
+            if url:
+                candidate = (3, "查看原文", url, "btn-detail")
+        elif tool_name in ("list_projects", "update_project_progress", "create_or_update_project"):
+            base_id = self._config.projects_base_id.strip()
+            sheet_id = self._config.projects_sheet_id.strip()
+            if base_id:
+                if sheet_id:
+                    url = f"https://alidocs.dingtalk.com/i/nodes/{base_id}?iframeQuery=entrance%3Ddata%26sheetId%3D{sheet_id}"
+                else:
+                    url = f"https://alidocs.dingtalk.com/i/nodes/{base_id}"
+                candidate = (2, "打开项目清单", url, "btn-link")
+        elif tool_name == "list_wiki_docs":
+            folder_id = str(result.get("folder_id") or "").strip()
+            if folder_id:
+                candidate = (1, "打开知识库", f"https://alidocs.dingtalk.com/i/nodes/{folder_id}", "btn-detail")
+
+        if candidate is None:
+            return
+        if self._action is None or candidate[0] >= self._action[0]:
+            self._action = candidate
+
+    def _action_params(self) -> dict[str, str]:
+        if self._action is None:
+            return {
+                "action_text": "",
+                "action_url": "",
+                "action_icon_l": "",
+                "action_icon_d": "",
+            }
+        _, label, url, icon_key = self._action
+        return {
+            "action_text": label,
+            "action_url": url,
+            "action_icon_l": f"{self._icon_base_url}/{icon_key}-light.png?v={ICON_ASSET_VERSION}",
+            "action_icon_d": f"{self._icon_base_url}/{icon_key}-dark.png?v={ICON_ASSET_VERSION}",
+        }
+
+    def push_text(self, full_text: str) -> None:
+        if not self.started or not full_text or not full_text.strip():
+            return
+        fixed = ensure_markdown_table_blank_lines(full_text)
+        now = self._monotonic()
+
+        if not self.has_streamed:
+            self.flow_status = AI_CARD_STATUS_INPUTING
+            try:
+                self._cloud.update_chat_card(
+                    out_track_id=self.out_track_id,
+                    card_params={"flowStatus": AI_CARD_STATUS_INPUTING},
+                )
+            except Exception as exc:
+                logger.warning("Failed to switch chat card to INPUTING (%s): %s", self.out_track_id, exc)
+            try:
+                self._cloud.stream_chat_card(
+                    out_track_id=self.out_track_id,
+                    content=fixed,
+                    is_finalize=False,
+                    is_error=False,
+                )
+                self.has_streamed = True
+                self._last_flush_ts = now
+                self._last_sent_text = fixed
+            except Exception as exc:
+                logger.warning("Failed initial chat card streaming push (%s): %s", self.out_track_id, exc)
+            return
+
+        if fixed == self._last_sent_text:
+            return
+        elapsed = now - self._last_flush_ts
+        delta_chars = len(fixed) - len(self._last_sent_text)
+        if elapsed < self._throttle_seconds and delta_chars < self._min_chars:
+            return
+
+        try:
+            self._cloud.stream_chat_card(
+                out_track_id=self.out_track_id,
+                content=fixed,
+                is_finalize=False,
+                is_error=False,
+            )
+            self._last_flush_ts = now
+            self._last_sent_text = fixed
+        except Exception as exc:
+            logger.warning("Failed chat card streaming update (%s): %s", self.out_track_id, exc)
+
+    def finish(self, final_text: str) -> None:
+        if not self.started:
+            return
+        fixed = ensure_markdown_table_blank_lines(final_text.strip() or "（无文本回复）")
+        if self.has_streamed:
+            try:
+                self._cloud.stream_chat_card(
+                    out_track_id=self.out_track_id,
+                    content=fixed,
+                    is_finalize=True,
+                    is_error=False,
+                )
+            except Exception as exc:
+                logger.warning("Failed to finalize streaming channel (%s): %s", self.out_track_id, exc)
+
+        params = {
+            "flowStatus": AI_CARD_STATUS_FINISHED,
+            "content": fixed,
+            "summary": _summarize_reply(fixed),
+            **self._action_params(),
+        }
+        self._cloud.update_chat_card(out_track_id=self.out_track_id, card_params=params)
+        self.flow_status = AI_CARD_STATUS_FINISHED
+
+    def fail(self, error_text: str) -> None:
+        if not self.started:
+            return
+        cleaned = (error_text or "处理回复时发生异常，请稍后重试。").strip()[:300]
+        if self.has_streamed:
+            try:
+                self._cloud.stream_chat_card(
+                    out_track_id=self.out_track_id,
+                    content=self._last_sent_text or cleaned,
+                    is_finalize=True,
+                    is_error=True,
+                )
+            except Exception:
+                pass
+        self._cloud.update_chat_card(
+            out_track_id=self.out_track_id,
+            card_params={
+                "flowStatus": AI_CARD_STATUS_FAILED,
+                "error_text": cleaned,
+                "summary": "Lumi 回复失败",
+                "action_text": "",
+                "action_url": "",
+                "action_icon_l": "",
+                "action_icon_d": "",
+            },
+        )
+        self.flow_status = AI_CARD_STATUS_FAILED
+
 
 class BotChatHandler:
-    """Handles DingTalk robot private chat callbacks with local SQLite + DingTalk AI Table/Todo tools."""
+    """Handles DingTalk robot private chat callbacks with local SQLite + DingTalk AI Table/Todo/Wiki tools."""
 
     def __init__(
         self,
@@ -1061,6 +1542,9 @@ class BotChatHandler:
         reply_fn: Callable[[str, str], tuple[int, str]] | None = None,
         max_history_messages: int = 20,
         session_ttl_seconds: float = 1800.0,
+        stream_throttle_seconds: float = 0.2,
+        stream_min_chars: int = 80,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
         self._get_status = get_status_fn
@@ -1077,6 +1561,9 @@ class BotChatHandler:
         self._reply_fn = reply_fn or (lambda url, text: send_session_webhook_reply(url, text))
         self._max_history_messages = max_history_messages
         self._session_ttl_seconds = session_ttl_seconds
+        self._stream_throttle_seconds = stream_throttle_seconds
+        self._stream_min_chars = stream_min_chars
+        self._monotonic = monotonic_fn or time.monotonic
         self._lock = threading.Lock()
         self._seen_msg_ids: collections.deque[str] = collections.deque(maxlen=256)
         self._sessions: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -1091,7 +1578,7 @@ class BotChatHandler:
             return False
 
     def _get_history(self, user_id: str) -> list[dict[str, Any]]:
-        now = time.monotonic()
+        now = self._monotonic()
         with self._lock:
             entry = self._sessions.get(user_id)
             if entry is None:
@@ -1105,7 +1592,7 @@ class BotChatHandler:
     def _save_history(self, user_id: str, messages: list[dict[str, Any]]) -> None:
         trimmed = messages[-self._max_history_messages :]
         with self._lock:
-            self._sessions[user_id] = (time.monotonic(), trimmed)
+            self._sessions[user_id] = (self._monotonic(), trimmed)
 
     def _clear_history(self, user_id: str) -> None:
         with self._lock:
@@ -1191,15 +1678,36 @@ class BotChatHandler:
         except Exception as exc:
             return {"error": str(exc)}
 
-    def generate_reply(self, user_id: str, user_text: str) -> str:
-        """Run multi-step tool-calling chat completion and return assistant reply."""
+    def _call_llm(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        stream: bool,
+        on_text_delta: Callable[[str, str], None] | None,
+    ) -> dict[str, Any]:
+        if stream and hasattr(self._llm, "stream_complete"):
+            return self._llm.stream_complete(
+                messages,
+                tools=BOT_TOOL_DEFINITIONS,
+                on_text_delta=on_text_delta,
+            )
+        return self._llm.complete(messages, tools=BOT_TOOL_DEFINITIONS)
+
+    def _run_chat_turn(
+        self,
+        user_id: str,
+        user_text: str,
+        *,
+        card: ChatCardSession | None = None,
+    ) -> tuple[str, bool]:
+        """Run multi-step tool-calling chat completion. Returns (reply_text, is_error)."""
         cleaned = user_text.strip()
         if cleaned in ("/reset", "/clear", "清空对话", "重置对话"):
             self._clear_history(user_id)
-            return "已清空当前对话上下文。"
+            return ("已清空当前对话上下文。", False)
 
         if not self._llm.is_configured:
-            return "对话模型尚未配置（请在服务端 .env 配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）。"
+            return ("对话模型尚未配置（请在服务端 .env 配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）。", True)
 
         history = self._get_history(user_id)
         messages: list[dict[str, Any]] = [
@@ -1208,21 +1716,22 @@ class BotChatHandler:
             {"role": "user", "content": cleaned},
         ]
 
+        on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
         for _ in range(5):
             try:
-                resp = self._llm.complete(messages, tools=BOT_TOOL_DEFINITIONS)
+                resp = self._call_llm(messages, stream=(card is not None), on_text_delta=on_delta)
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:200]
                 logger.warning("Bot LLM HTTP %s: %s", exc.code, err_body)
-                return f"调用模型失败（HTTP {exc.code}），请稍后重试。"
+                return (f"调用模型失败（HTTP {exc.code}），请稍后重试。", True)
             except Exception as exc:
                 logger.warning("Bot LLM call failed: %s", exc)
-                return f"调用模型异常：{str(exc)[:160]}"
+                return (f"调用模型异常：{str(exc)[:160]}", True)
 
             choices = resp.get("choices") or []
             if not choices:
-                return "模型未返回有效内容。"
+                return ("模型未返回有效内容。", True)
             msg = choices[0].get("message") or {}
             tool_calls = msg.get("tool_calls") or []
 
@@ -1241,7 +1750,11 @@ class BotChatHandler:
                 fn = tc.get("function") or {}
                 fn_name = str(fn.get("name") or "")
                 fn_args = str(fn.get("arguments") or "{}")
+                if card is not None:
+                    card.set_status(TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…"))
                 result = self._execute_tool(user_id, fn_name, fn_args)
+                if card is not None:
+                    card.record_tool_action(fn_name, result)
                 messages.append(
                     {
                         "role": "tool",
@@ -1249,11 +1762,18 @@ class BotChatHandler:
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
+            if card is not None:
+                card.set_status("正在整理回复…")
         else:
             reply_text = "工具调用轮次过多，请把问题拆分后再试。"
 
         new_history = [*history, {"role": "user", "content": cleaned}, {"role": "assistant", "content": reply_text}]
         self._save_history(user_id, new_history)
+        return (reply_text, False)
+
+    def generate_reply(self, user_id: str, user_text: str) -> str:
+        """Run multi-step tool-calling chat completion and return assistant reply."""
+        reply_text, _ = self._run_chat_turn(user_id, user_text, card=None)
         return reply_text
 
     def handle_stream_message(
@@ -1274,15 +1794,53 @@ class BotChatHandler:
 
         session_webhook = str(payload.get("sessionWebhook") or "").strip()
         user_text = extract_user_text(payload)
-        if not session_webhook or not user_text:
+        template_id = (self.config.dingtalk.chat_card_template_id or "").strip()
+        if not user_text or (not template_id and not session_webhook):
             return (200, {"ok": True, "ignored": True})
 
+        target_user_id = sender_staff_id or (self.config.dingtalk.oto_user_ids[0] if self.config.dingtalk.oto_user_ids else "")
+
         def _run() -> None:
+            card: ChatCardSession | None = None
+            if template_id and target_user_id:
+                candidate = ChatCardSession(
+                    cloud=self._cloud,
+                    config=self.config.dingtalk,
+                    user_id=target_user_id,
+                    template_id=template_id,
+                    throttle_seconds=self._stream_throttle_seconds,
+                    min_chars=self._stream_min_chars,
+                    monotonic_fn=self._monotonic,
+                )
+                try:
+                    candidate.start()
+                    card = candidate
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to deliver initial AI chat card (falling back to sessionWebhook): %s",
+                        exc,
+                    )
+
             try:
-                reply = self.generate_reply(sender_staff_id or "default", user_text)
-                self._reply_fn(session_webhook, reply)
-            except Exception:
+                reply, is_error = self._run_chat_turn(
+                    sender_staff_id or "default",
+                    user_text,
+                    card=card,
+                )
+                if card is not None:
+                    if is_error:
+                        card.fail(reply)
+                    else:
+                        card.finish(reply)
+                elif session_webhook:
+                    self._reply_fn(session_webhook, ensure_markdown_table_blank_lines(reply))
+            except Exception as exc:
                 logger.exception("Failed to process DingTalk bot chat reply")
+                if card is not None:
+                    try:
+                        card.fail(f"处理回复时发生异常：{str(exc)[:160]}")
+                    except Exception:
+                        logger.exception("Failed to mark DingTalk chat card as FAILED")
 
         if background:
             thread = threading.Thread(target=_run, name="xlumi-bot-chat", daemon=True)

@@ -48,6 +48,7 @@ class DingTalkConfig:
     robot_code: str | None = None
     oto_user_ids: tuple[str, ...] = ()
     card_template_id: str | None = None
+    chat_card_template_id: str | None = None
     card_callback_route_key: str | None = None
     card_callback_secret: str | None = None
     projects_base_id: str = ""

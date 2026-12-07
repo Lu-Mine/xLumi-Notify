@@ -213,6 +213,7 @@ def load_config(
     robot_code = _env_str("DINGTALK_ROBOT_CODE") or app_key
     oto_user_ids = _env_csv("DINGTALK_OTO_USER_IDS")
     card_template_id = _env_str("DINGTALK_CARD_TEMPLATE_ID") or None
+    chat_card_template_id = _env_str("DINGTALK_CHAT_CARD_TEMPLATE_ID") or None
     card_callback_route_key = _env_str("DINGTALK_CARD_CALLBACK_ROUTE_KEY") or None
     card_callback_secret = _env_str("DINGTALK_CARD_CALLBACK_SECRET") or None
     projects_base_id = _env_str("DINGTALK_PROJECTS_BASE_ID")
@@ -254,6 +255,7 @@ def load_config(
         robot_code=robot_code,
         oto_user_ids=oto_user_ids,
         card_template_id=card_template_id,
+        chat_card_template_id=chat_card_template_id,
         card_callback_route_key=card_callback_route_key,
         card_callback_secret=card_callback_secret,
         projects_base_id=projects_base_id,
