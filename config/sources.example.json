@@ -1,0 +1,73 @@
+{
+  "github_repos": [
+    {
+      "repo": "Lu-Mine/xLumi",
+      "display_name": "xLumi",
+      "branch": "main",
+      "workflow_path": ".github/workflows/deploy.yml",
+      "site_url": "https://xlumi.cn",
+      "environment": "prod"
+    },
+    {
+      "repo": "Lu-Mine/xLumi-ID",
+      "display_name": "xLumi-ID",
+      "branch": "main",
+      "workflow_path": ".github/workflows/deploy.yml",
+      "site_url": "https://id.xlumi.cn",
+      "environment": "prod"
+    },
+    {
+      "repo": "Lu-Mine/polumix",
+      "display_name": "Polumix",
+      "branch": "master",
+      "workflow_path": ".github/workflows/deploy.yml",
+      "site_url": "https://plm.xlumi.cn",
+      "environment": "prod"
+    },
+    {
+      "repo": "Lu-Mine/Synconym",
+      "display_name": "Synconym",
+      "branch": "master",
+      "workflow_path": ".github/workflows/deploy.yml",
+      "site_url": "https://syn.xlumi.cn",
+      "environment": "prod"
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "windows-backup",
+      "token_env": "SOURCE_TOKEN_WINDOWS_BACKUP",
+      "allowed_event_types": [
+        "backup.succeeded",
+        "backup.failed"
+      ],
+      "allowed_monitors": [
+        "windows-luminas-backup"
+      ]
+    },
+    {
+      "source_id": "xlumi-apps",
+      "token_env": "SOURCE_TOKEN_XLUMI_APPS",
+      "allowed_event_types": [
+        "app.*",
+        "task.*",
+        "review.*",
+        "service.*"
+      ],
+      "allowed_monitors": []
+    }
+  ],
+  "monitors": [
+    {
+      "id": "windows-luminas-backup",
+      "name": "Windows -> LumiNAS 备份",
+      "source_id": "windows-backup",
+      "environment": "prod",
+      "expected_interval_seconds": 86400,
+      "grace_seconds": 64800,
+      "startup_grace_seconds": 151200,
+      "runbook_hint": "检查 Windows 计划任务、开机补跑或 %LOCALAPPDATA%\\restic\\logs",
+      "action_url": ""
+    }
+  ]
+}
