@@ -1280,6 +1280,20 @@ def sanitize_streaming_markdown(text: str) -> str:
     return result
 
 
+def is_short_plain_reply(text: str) -> bool:
+    """Return True when text is a short single-line plain message best sent as a native text bubble."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if not stripped or len(stripped) > 45 or "\n" in stripped:
+        return False
+    if any(tok in stripped for tok in ("```", "~~~", "`", "**", "~~", "|", "](", "<font", "<br")):
+        return False
+    if stripped.startswith(("#", ">", "- ", "* ", "1. ")):
+        return False
+    return True
+
+
 def needs_wide_card_layout(text: str) -> bool:
     """Return True when reply content benefits from PC widescreen layout (tables, code, or longer prose)."""
     if not text:
@@ -1491,6 +1505,8 @@ class ChatCardSession:
         template_id: str,
         throttle_seconds: float = 0.2,
         min_chars: int = 80,
+        promote_delay_seconds: float = 0.45,
+        has_webhook_fallback: bool = False,
         monotonic_fn: Callable[[], float] | None = None,
         icon_base_url: str = DEFAULT_ICON_BASE_URL,
     ) -> None:
@@ -1500,13 +1516,17 @@ class ChatCardSession:
         self._template_id = template_id
         self._throttle_seconds = max(0.0, throttle_seconds)
         self._min_chars = max(1, min_chars)
+        self._promote_delay_seconds = max(0.0, promote_delay_seconds)
+        self._has_webhook_fallback = has_webhook_fallback
         self._monotonic = monotonic_fn or time.monotonic
         self._icon_base_url = icon_base_url.rstrip("/")
 
         self.out_track_id = f"lumi-chat-{uuid.uuid4().hex[:20]}"
         self.started = False
+        self.start_failed = False
         self.flow_status = AI_CARD_STATUS_PROCESSING
         self.has_streamed = False
+        self.tool_used = False
         self._wide_layout = False
         self._prefer_wide = False
         self._first_delta_ts: float | None = None
@@ -1516,6 +1536,10 @@ class ChatCardSession:
         # (priority, label, url, icon_key)
         self._action: tuple[int, str, str, str] | None = None
 
+    @property
+    def has_action(self) -> bool:
+        return self._action is not None
+
     @staticmethod
     def _layout_params(wide: bool) -> dict[str, str]:
         return {
@@ -1523,25 +1547,43 @@ class ChatCardSession:
             "autoLayout": "true" if wide else "false",
         }
 
-    def start(self, status_text: str = "正在思考…") -> None:
+    def start(self, status_text: str = "正在思考…", *, auto_layout: bool = False) -> None:
         self._last_status_text = status_text
-        self._wide_layout = False
-        self._prefer_wide = False
-        self._first_delta_ts = None
+        self._wide_layout = bool(auto_layout)
         self._cloud.create_and_deliver_chat_card(
             user_id=self._user_id,
             out_track_id=self.out_track_id,
             template_id=self._template_id,
             status_text=status_text,
             summary="Lumi 回复",
-            auto_layout=False,
+            auto_layout=self._wide_layout,
         )
         self.started = True
         self.flow_status = AI_CARD_STATUS_PROCESSING
 
-    def mark_tool_used(self) -> None:
-        """Mark that this turn invoked tools so streaming mounts directly at wide width."""
+    def ensure_started(self, status_text: str = "正在思考…", *, auto_layout: bool = False) -> bool:
+        """Lazily create & deliver the AI Card on first promotion trigger."""
+        if self.started:
+            return True
+        if self.start_failed:
+            return False
+        try:
+            self.start(status_text=status_text, auto_layout=auto_layout)
+            return True
+        except Exception as exc:
+            self.start_failed = True
+            logger.warning(
+                "Failed to deliver AI chat card (will fall back to sessionWebhook if available): %s",
+                exc,
+            )
+            return False
+
+    def mark_tool_used(self, status_text: str = "正在查询数据…") -> None:
+        """Mark that this turn invoked tools and immediately promote to a wide AI Card."""
+        self.tool_used = True
         self._prefer_wide = True
+        if not self.started:
+            self.ensure_started(status_text=status_text, auto_layout=True)
 
     def set_status(self, status_text: str) -> None:
         if not self.started or self.flow_status != AI_CARD_STATUS_PROCESSING:
@@ -1614,18 +1656,29 @@ class ChatCardSession:
         }
 
     def push_text(self, full_text: str) -> None:
-        if not self.started or not full_text or not full_text.strip():
+        if self.start_failed or not full_text or not full_text.strip():
             return
         fixed = sanitize_streaming_markdown(full_text)
         if not fixed.strip():
             return
         now = self._monotonic()
 
+        if not self.started:
+            if self._first_delta_ts is None:
+                self._first_delta_ts = now
+            # If we have a webhook fallback for short plain text replies, keep buffering briefly
+            # until content clearly needs rich/long AI Card streaming or exceeds promote delay.
+            if self._has_webhook_fallback and not self._prefer_wide:
+                if is_short_plain_reply(full_text) and (now - self._first_delta_ts) < self._promote_delay_seconds:
+                    return
+            want_wide = self._prefer_wide or needs_wide_card_layout(fixed)
+            if not self.ensure_started(status_text="正在整理回复…", auto_layout=want_wide):
+                return
+
         if not self.has_streamed:
             if self._first_delta_ts is None:
                 self._first_delta_ts = now
             want_wide = self._wide_layout or self._prefer_wide or needs_wide_card_layout(fixed)
-            # Briefly wait up to 350ms on short non-tool prefixes so Status 2 mounts at the right width on frame 1.
             if not want_wide and len(fixed.strip()) < 36 and "\n" not in fixed and (now - self._first_delta_ts) < 0.35:
                 return
 
@@ -1976,8 +2029,9 @@ class BotChatHandler:
                 fn_name = str(fn.get("name") or "")
                 fn_args = str(fn.get("arguments") or "{}")
                 if card is not None:
-                    card.mark_tool_used()
-                    card.set_status(TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…"))
+                    hint = TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…")
+                    card.mark_tool_used(status_text=hint)
+                    card.set_status(hint)
                 result = self._execute_tool(user_id, fn_name, fn_args)
                 if card is not None:
                     card.record_tool_action(fn_name, result)
@@ -2034,42 +2088,34 @@ class BotChatHandler:
         target_user_id = sender_staff_id or (self.config.dingtalk.oto_user_ids[0] if self.config.dingtalk.oto_user_ids else "")
         is_reset_cmd = self._is_reset_command(user_text)
 
+        def _send_plain_text(text: str) -> None:
+            if self._custom_reply_fn:
+                self._reply_fn(session_webhook, text)
+            else:
+                send_session_webhook_reply(session_webhook, text, msgtype="text")
+
         def _run() -> None:
             if is_reset_cmd:
                 self._clear_history(sender_staff_id or "default")
                 if session_webhook:
                     try:
-                        if self._custom_reply_fn:
-                            self._reply_fn(session_webhook, "已清空当前对话上下文。")
-                        else:
-                            send_session_webhook_reply(
-                                session_webhook,
-                                "已清空当前对话上下文。",
-                                msgtype="text",
-                            )
+                        _send_plain_text("已清空当前对话上下文。")
                         return
                     except Exception as exc:
                         logger.warning("Failed to send /reset reply via sessionWebhook: %s", exc)
 
             card: ChatCardSession | None = None
             if template_id and target_user_id:
-                candidate = ChatCardSession(
+                card = ChatCardSession(
                     cloud=self._cloud,
                     config=self.config.dingtalk,
                     user_id=target_user_id,
                     template_id=template_id,
                     throttle_seconds=self._stream_throttle_seconds,
                     min_chars=self._stream_min_chars,
+                    has_webhook_fallback=bool(session_webhook),
                     monotonic_fn=self._monotonic,
                 )
-                try:
-                    candidate.start()
-                    card = candidate
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to deliver initial AI chat card (falling back to sessionWebhook): %s",
-                        exc,
-                    )
 
             try:
                 reply, is_error = self._run_chat_turn(
@@ -2077,20 +2123,42 @@ class BotChatHandler:
                     user_text,
                     card=card,
                 )
-                if card is not None:
+                if card is not None and card.started:
                     if is_error:
                         card.fail(reply)
                     else:
                         card.finish(reply)
+                elif (
+                    session_webhook
+                    and (is_error or (card is not None and card.start_failed) or (is_short_plain_reply(reply) and (card is None or not card.has_action)))
+                ):
+                    if is_error or is_short_plain_reply(reply):
+                        _send_plain_text(reply.strip())
+                    else:
+                        self._reply_fn(session_webhook, normalize_chat_markdown(reply))
+                elif card is not None and not card.start_failed:
+                    want_wide = card.tool_used or needs_wide_card_layout(reply)
+                    if card.ensure_started(status_text="正在整理回复…", auto_layout=want_wide):
+                        if is_error:
+                            card.fail(reply)
+                        else:
+                            card.finish(reply)
+                    elif session_webhook:
+                        self._reply_fn(session_webhook, normalize_chat_markdown(reply))
                 elif session_webhook:
-                    self._reply_fn(session_webhook, ensure_markdown_table_blank_lines(reply))
+                    self._reply_fn(session_webhook, normalize_chat_markdown(reply))
             except Exception as exc:
                 logger.exception("Failed to process DingTalk bot chat reply")
-                if card is not None:
+                if card is not None and card.started:
                     try:
                         card.fail(f"处理回复时发生异常：{str(exc)[:160]}")
                     except Exception:
                         logger.exception("Failed to mark DingTalk chat card as FAILED")
+                elif session_webhook:
+                    try:
+                        _send_plain_text(f"处理回复时发生异常：{str(exc)[:160]}")
+                    except Exception:
+                        logger.exception("Failed to send error fallback via sessionWebhook")
 
         if background:
             thread = threading.Thread(target=_run, name="xlumi-bot-chat", daemon=True)

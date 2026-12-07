@@ -16,6 +16,7 @@ from xlumi_notify.bot_chat import (
     DingTalkCloudClient,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
+    is_short_plain_reply,
     needs_wide_card_layout,
     normalize_chat_markdown,
     parse_sse_chat_stream,
@@ -569,6 +570,16 @@ class TestStreamingAICard(unittest.TestCase):
         s_tbl = sanitize_streaming_markdown("汇总如下：\n| 项目 | 状态 |")
         self.assertEqual(s_tbl, "汇总如下：")
 
+        # Short plain reply detection for native text bubble routing
+        self.assertTrue(is_short_plain_reply("在的，有什么需要？"))
+        self.assertTrue(is_short_plain_reply("好的，已收到。"))
+        self.assertFalse(is_short_plain_reply("第一行\n第二行"))
+        self.assertFalse(is_short_plain_reply("**加粗标题**"))
+        self.assertFalse(is_short_plain_reply("> 引用结论"))
+        self.assertFalse(
+            is_short_plain_reply("这是一句明显超过了四十五个字符长度限制的普通文本回复，应当自动升级为钉钉 AI 流式对话卡片来进行清晰展示。")
+        )
+
         # Dynamic width heuristics: short replies stay compact; tables/code/long prose widen
         self.assertFalse(needs_wide_card_layout("已清空当前对话上下文。"))
         self.assertFalse(needs_wide_card_layout("你好，随时待命。"))
@@ -698,26 +709,25 @@ class TestStreamingAICard(unittest.TestCase):
             self.assertEqual(webhook_replies, [])
 
             card_calls = [c for c in recorded_http if "/v1.0/card/" in c["url"]]
-            # 1) Initial createAndDeliver starts compact (autoLayout=false) + silent notificationOff
+            # 1) Tool call immediately promotes to wide AI card (autoLayout=true) + silent notificationOff
             self.assertTrue(card_calls[0]["url"].endswith("/v1.0/card/instances/createAndDeliver"))
             init_params = card_calls[0]["body"]["cardData"]["cardParamMap"]
             self.assertEqual(card_calls[0]["body"]["cardTemplateId"], "chat-tpl-001.schema")
             self.assertEqual(init_params["flowStatus"], AI_CARD_STATUS_PROCESSING)
-            self.assertEqual(init_params["status_text"], "正在思考…")
-            self.assertEqual(init_params["autoLayout"], "false")
-            self.assertEqual(json.loads(init_params["config"]), {"autoLayout": False})
+            self.assertEqual(init_params["status_text"], "正在查阅项目清单…")
+            self.assertEqual(init_params["autoLayout"], "true")
+            self.assertEqual(json.loads(init_params["config"]), {"autoLayout": True})
             space_model = card_calls[0]["body"]["imRobotOpenSpaceModel"]
             self.assertNotIn("lastMessageI18n", space_model)
             self.assertEqual(space_model.get("notification"), {"notificationOff": True})
 
-            # 2) Tool status updates occurred during PROCESSING
+            # 2) Subsequent tool status updates occurred during PROCESSING
             status_updates = [
                 c["body"]["cardData"]["cardParamMap"]["status_text"]
                 for c in card_calls
                 if c["url"].endswith("/v1.0/card/instances")
                 and "status_text" in c["body"]["cardData"]["cardParamMap"]
             ]
-            self.assertIn("正在查阅项目清单…", status_updates)
             self.assertIn("正在读取知识库文档…", status_updates)
 
             # 3) Transition to INPUTING happened before streaming calls
@@ -782,7 +792,34 @@ class TestStreamingAICard(unittest.TestCase):
         )
         cloud = DingTalkCloudClient(cfg.dingtalk, clock=FakeClock(), token_manager=_FakeTokenManager(), http_fn=_fake_http)
 
-        # Case A: Ordinary chat (no tools) -> action_url and action_text empty
+        # Case A: Short plain chat WITH sessionWebhook -> native text bubble (zero AI card calls!)
+        webhook_replies: list[tuple[str, str]] = []
+        llm_short = _FakeStreamingLLM(
+            turns=[[_sse_line({"choices": [{"delta": {"content": "在的，有什么需要？"}}]}), b"data: [DONE]\n"]],
+        )
+        handler_short = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=llm_short,
+            reply_fn=lambda u, t: (webhook_replies.append((u, t)) or (200, "{}")),
+            monotonic_fn=llm_short.monotonic,
+        )
+        handler_short.handle_stream_message(
+            {
+                "msgId": "m-short-bubble",
+                "msgtype": "text",
+                "text": {"content": "在吗"},
+                "senderStaffId": "owner1",
+                "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+            },
+            background=False,
+        )
+        self.assertEqual(recorded_http, [])
+        self.assertEqual(len(webhook_replies), 1)
+        self.assertEqual(webhook_replies[0][1], "在的，有什么需要？")
+
+        # Case A2: Ordinary short chat WITHOUT sessionWebhook (card-only) -> compact AI card, action hidden
         llm_plain = _FakeStreamingLLM(
             turns=[[_sse_line({"choices": [{"delta": {"content": "你好，随时待命。"}}]}), b"data: [DONE]\n"]],
         )
