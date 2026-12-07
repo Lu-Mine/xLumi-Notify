@@ -970,17 +970,18 @@ class DingTalkCloudClient:
         template_id: str,
         status_text: str = "正在思考…",
         summary: str = "Lumi 回复",
+        auto_layout: bool = False,
     ) -> dict[str, Any]:
         """Deliver an initial AI streaming chat card (flowStatus=PROCESSING) in 1-on-1 robot chat."""
         summary_text = (summary or "Lumi 回复")[:80]
-        auto_layout_cfg = json.dumps({"autoLayout": True}, separators=(",", ":"))
+        auto_layout_cfg = json.dumps({"autoLayout": bool(auto_layout)}, separators=(",", ":"))
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
             "cardData": {
                 "cardParamMap": {
                     "config": auto_layout_cfg,
-                    "autoLayout": "true",
+                    "autoLayout": "true" if auto_layout else "false",
                     "flowStatus": AI_CARD_STATUS_PROCESSING,
                     "status_text": status_text[:80],
                     "content": "",
@@ -1270,6 +1271,26 @@ def sanitize_streaming_markdown(text: str) -> str:
     return result
 
 
+def needs_wide_card_layout(text: str) -> bool:
+    """Return True when reply content benefits from PC widescreen layout (tables, code, or longer prose)."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if len(stripped) >= 120:
+        return True
+    if "```" in stripped or "~~~" in stripped:
+        return True
+    lines = stripped.splitlines()
+    if len(lines) >= 5:
+        return True
+    for line in lines:
+        if "|" in line and _TABLE_DIVIDER_RE.match(line):
+            return True
+        if len(line) >= 50:
+            return True
+    return False
+
+
 def _summarize_reply(text: str, *, default: str = "Lumi 回复", max_len: int = 60) -> str:
     """Extract a clean single-line summary for card conversation previews."""
     for raw_line in text.splitlines():
@@ -1474,20 +1495,30 @@ class ChatCardSession:
         self.started = False
         self.flow_status = AI_CARD_STATUS_PROCESSING
         self.has_streamed = False
+        self._wide_layout = False
         self._last_status_text = "正在思考…"
         self._last_flush_ts = 0.0
         self._last_sent_text = ""
         # (priority, label, url, icon_key)
         self._action: tuple[int, str, str, str] | None = None
 
+    @staticmethod
+    def _layout_params(wide: bool) -> dict[str, str]:
+        return {
+            "config": json.dumps({"autoLayout": bool(wide)}, separators=(",", ":")),
+            "autoLayout": "true" if wide else "false",
+        }
+
     def start(self, status_text: str = "正在思考…") -> None:
         self._last_status_text = status_text
+        self._wide_layout = False
         self._cloud.create_and_deliver_chat_card(
             user_id=self._user_id,
             out_track_id=self.out_track_id,
             template_id=self._template_id,
             status_text=status_text,
             summary="Lumi 回复",
+            auto_layout=False,
         )
         self.started = True
         self.flow_status = AI_CARD_STATUS_PROCESSING
@@ -1565,13 +1596,18 @@ class ChatCardSession:
         if not fixed.strip():
             return
         now = self._monotonic()
+        should_widen = (not self._wide_layout) and needs_wide_card_layout(fixed)
 
         if not self.has_streamed:
             self.flow_status = AI_CARD_STATUS_INPUTING
+            update_params: dict[str, str] = {"flowStatus": AI_CARD_STATUS_INPUTING}
+            if should_widen:
+                self._wide_layout = True
+                update_params.update(self._layout_params(True))
             try:
                 self._cloud.update_chat_card(
                     out_track_id=self.out_track_id,
-                    card_params={"flowStatus": AI_CARD_STATUS_INPUTING},
+                    card_params=update_params,
                 )
             except Exception as exc:
                 logger.warning("Failed to switch chat card to INPUTING (%s): %s", self.out_track_id, exc)
@@ -1588,6 +1624,19 @@ class ChatCardSession:
             except Exception as exc:
                 logger.warning("Failed initial chat card streaming push (%s): %s", self.out_track_id, exc)
             return
+
+        if should_widen:
+            self._wide_layout = True
+            try:
+                self._cloud.update_chat_card(
+                    out_track_id=self.out_track_id,
+                    card_params={
+                        "flowStatus": AI_CARD_STATUS_INPUTING,
+                        **self._layout_params(True),
+                    },
+                )
+            except Exception as exc:
+                logger.warning("Failed to widen chat card dynamically (%s): %s", self.out_track_id, exc)
 
         if fixed == self._last_sent_text:
             return
@@ -1612,11 +1661,16 @@ class ChatCardSession:
         if not self.started:
             return
         fixed = normalize_chat_markdown(final_text.strip() or "（无文本回复）")
+        if not self._wide_layout and needs_wide_card_layout(fixed):
+            self._wide_layout = True
         if not self.has_streamed:
             try:
                 self._cloud.update_chat_card(
                     out_track_id=self.out_track_id,
-                    card_params={"flowStatus": AI_CARD_STATUS_INPUTING},
+                    card_params={
+                        "flowStatus": AI_CARD_STATUS_INPUTING,
+                        **self._layout_params(self._wide_layout),
+                    },
                 )
             except Exception as exc:
                 logger.warning("Failed to switch chat card to INPUTING before finalize (%s): %s", self.out_track_id, exc)
@@ -1634,8 +1688,7 @@ class ChatCardSession:
         summary_text = _summarize_reply(fixed)
         last_msg_i18n = json.dumps({"ZH_CN": summary_text, "zh_CN": summary_text}, ensure_ascii=False)
         params = {
-            "config": json.dumps({"autoLayout": True}, separators=(",", ":")),
-            "autoLayout": "true",
+            **self._layout_params(self._wide_layout),
             "flowStatus": AI_CARD_STATUS_FINISHED,
             "content": fixed,
             "summary": summary_text,
@@ -1663,8 +1716,7 @@ class ChatCardSession:
         self._cloud.update_chat_card(
             out_track_id=self.out_track_id,
             card_params={
-                "config": json.dumps({"autoLayout": True}, separators=(",", ":")),
-                "autoLayout": "true",
+                **self._layout_params(self._wide_layout),
                 "flowStatus": AI_CARD_STATUS_FAILED,
                 "error_text": cleaned,
                 "summary": "Lumi 回复失败",

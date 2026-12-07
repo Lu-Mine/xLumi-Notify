@@ -16,6 +16,7 @@ from xlumi_notify.bot_chat import (
     DingTalkCloudClient,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
+    needs_wide_card_layout,
     normalize_chat_markdown,
     parse_sse_chat_stream,
     sanitize_streaming_markdown,
@@ -568,6 +569,13 @@ class TestStreamingAICard(unittest.TestCase):
         s_tbl = sanitize_streaming_markdown("汇总如下：\n| 项目 | 状态 |")
         self.assertEqual(s_tbl, "汇总如下：")
 
+        # Dynamic width heuristics: short replies stay compact; tables/code/long prose widen
+        self.assertFalse(needs_wide_card_layout("已清空当前对话上下文。"))
+        self.assertFalse(needs_wide_card_layout("你好，随时待命。"))
+        self.assertTrue(needs_wide_card_layout("| 项目 | 状态 |\n| --- | --- |\n| xLumi | 正常 |"))
+        self.assertTrue(needs_wide_card_layout("命令：\n```bash\necho ok\n```"))
+        self.assertTrue(needs_wide_card_layout("这是一段较长的说明文字。" * 12))
+
     def test_streaming_card_throttling_tool_links_and_finalize(self) -> None:
         recorded_http: list[dict[str, Any]] = []
 
@@ -690,14 +698,14 @@ class TestStreamingAICard(unittest.TestCase):
             self.assertEqual(webhook_replies, [])
 
             card_calls = [c for c in recorded_http if "/v1.0/card/" in c["url"]]
-            # 1) Initial createAndDeliver with PROCESSING + autoLayout + no frozen lastMessageI18n
+            # 1) Initial createAndDeliver starts compact (autoLayout=false) + silent notificationOff
             self.assertTrue(card_calls[0]["url"].endswith("/v1.0/card/instances/createAndDeliver"))
             init_params = card_calls[0]["body"]["cardData"]["cardParamMap"]
             self.assertEqual(card_calls[0]["body"]["cardTemplateId"], "chat-tpl-001.schema")
             self.assertEqual(init_params["flowStatus"], AI_CARD_STATUS_PROCESSING)
             self.assertEqual(init_params["status_text"], "正在思考…")
-            self.assertEqual(init_params["autoLayout"], "true")
-            self.assertEqual(json.loads(init_params["config"]), {"autoLayout": True})
+            self.assertEqual(init_params["autoLayout"], "false")
+            self.assertEqual(json.loads(init_params["config"]), {"autoLayout": False})
             space_model = card_calls[0]["body"]["imRobotOpenSpaceModel"]
             self.assertNotIn("lastMessageI18n", space_model)
             self.assertEqual(space_model.get("notification"), {"notificationOff": True})
@@ -722,11 +730,13 @@ class TestStreamingAICard(unittest.TestCase):
             # Table blank line inserted cleanly
             self.assertIn("详情：\n\n| 项 | 值 |", streaming_calls[2]["body"]["content"])
 
-            # 4) Final PUT /v1.0/card/instances sets FINISHED + summary + wiki doc button ("查看原文")
+            # 4) Final PUT /v1.0/card/instances sets FINISHED + widened layout (table present) + summary + button
             final_call = card_calls[-1]
             self.assertTrue(final_call["url"].endswith("/v1.0/card/instances"))
             final_params = final_call["body"]["cardData"]["cardParamMap"]
             self.assertEqual(final_params["flowStatus"], AI_CARD_STATUS_FINISHED)
+            self.assertEqual(final_params["autoLayout"], "true")
+            self.assertEqual(json.loads(final_params["config"]), {"autoLayout": True})
             self.assertEqual(final_params["summary"], "结论：OIDC 密钥不匹配。")
             self.assertEqual(json.loads(final_params["sys_lastMessageI18n"])["ZH_CN"], "结论：OIDC 密钥不匹配。")
             self.assertEqual(final_params["action_text"], "查看原文")
@@ -788,6 +798,8 @@ class TestStreamingAICard(unittest.TestCase):
         )
         final_plain = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
         self.assertEqual(final_plain["flowStatus"], AI_CARD_STATUS_FINISHED)
+        self.assertEqual(final_plain["autoLayout"], "false")
+        self.assertEqual(json.loads(final_plain["config"]), {"autoLayout": False})
         self.assertEqual(final_plain["action_url"], "")
         self.assertEqual(final_plain["action_text"], "")
 
