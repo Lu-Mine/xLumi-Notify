@@ -58,7 +58,8 @@ _CLOSE_FONT_RE = re.compile(r"</font\s*>", re.IGNORECASE)
 
 BOT_SYSTEM_PROMPT = (
     "你是 Lumi，运行在主人个人 ECS 上的运维与个人工作台助手，通过钉钉单聊服务。"
-    "回答直接、简洁、用简体中文，不写客套话、免责声明或多余表情符号。\n"
+    "回答直接、简洁、用简体中文，不写客套话、免责声明或多余表情符号；"
+    "日常打招呼或简单闲聊直接一两句简短回应，不要主动罗列功能清单或反问推销。\n"
     "工具使用规则：\n"
     "- 涉及服务健康、备份、ETScaper 心跳或近期部署时，调用 get_notify_status；\n"
     "- 涉及项目清单、状态或进度时，调用钉钉 AI 表格工具（list_projects / update_project_progress / create_or_update_project）；\n"
@@ -1280,39 +1281,46 @@ def sanitize_streaming_markdown(text: str) -> str:
     return result
 
 
+def _line_visual_width(line: str) -> int:
+    """Estimate horizontal visual width (CJK/wide char = 2, ASCII = 1)."""
+    return sum(2 if ord(ch) > 127 else 1 for ch in line)
+
+
 def is_short_plain_reply(text: str) -> bool:
-    """Return True when text is a short single-line plain message best sent as a native text bubble."""
+    """Return True when text is a short plain message (1-3 short lines, no Markdown) best sent as a native text bubble."""
     if not text:
         return False
     stripped = text.strip()
-    if not stripped or len(stripped) > 45 or "\n" in stripped:
+    if not stripped or len(stripped) > 80:
+        return False
+    lines = stripped.splitlines()
+    if len(lines) > 3:
         return False
     if any(tok in stripped for tok in ("```", "~~~", "`", "**", "~~", "|", "](", "<font", "<br")):
         return False
-    if stripped.startswith(("#", ">", "- ", "* ", "1. ")):
-        return False
+    for line in lines:
+        s = line.strip()
+        if s.startswith(("#", ">", "- ", "* ", "1. ")):
+            return False
+        if _line_visual_width(s) > 52:
+            return False
     return True
 
 
 def needs_wide_card_layout(text: str) -> bool:
-    """Return True when reply content benefits from PC widescreen layout (tables, code, or longer prose)."""
+    """Return True only when reply genuinely needs horizontal width (tables, code, long lines, or long prose)."""
     if not text:
         return False
     stripped = text.strip()
-    if len(stripped) >= 48:
+    if len(stripped) >= 260:
         return True
     if "```" in stripped or "~~~" in stripped:
         return True
-    lines = stripped.splitlines()
-    if len(lines) >= 3:
-        return True
-    for line in lines:
+    for line in stripped.splitlines():
         s = line.strip()
-        if s.startswith(">") or s.startswith("- ") or s.startswith("1. "):
+        if "|" in line and (_TABLE_DIVIDER_RE.match(line) or (s.startswith("|") and s.count("|") >= 2)):
             return True
-        if "|" in line and (_TABLE_DIVIDER_RE.match(line) or s.startswith("|")):
-            return True
-        if len(line) >= 36:
+        if _line_visual_width(s) >= 64:
             return True
     return False
 
@@ -1493,6 +1501,9 @@ class OpenAIChatClient:
             return parse_sse_chat_stream(resp, on_text_delta=on_text_delta)
 
 
+WIDE_PREFER_TOOLS = frozenset({"list_projects", "read_wiki_doc", "get_notify_status"})
+
+
 class ChatCardSession:
     """Manages a single DingTalk AI streaming chat card lifecycle with throttled updates."""
 
@@ -1578,12 +1589,14 @@ class ChatCardSession:
             )
             return False
 
-    def mark_tool_used(self, status_text: str = "正在查询数据…") -> None:
-        """Mark that this turn invoked tools and immediately promote to a wide AI Card."""
+    def mark_tool_used(self, tool_name: str = "", status_text: str = "正在查询数据…") -> None:
+        """Mark that this turn invoked tools and lazily deliver the AI Card."""
         self.tool_used = True
-        self._prefer_wide = True
+        prefer_wide = tool_name in WIDE_PREFER_TOOLS
+        if prefer_wide:
+            self._prefer_wide = True
         if not self.started:
-            self.ensure_started(status_text=status_text, auto_layout=True)
+            self.ensure_started(status_text=status_text, auto_layout=prefer_wide)
 
     def set_status(self, status_text: str) -> None:
         if not self.started or self.flow_status != AI_CARD_STATUS_PROCESSING:
@@ -1679,7 +1692,7 @@ class ChatCardSession:
             if self._first_delta_ts is None:
                 self._first_delta_ts = now
             want_wide = self._wide_layout or self._prefer_wide or needs_wide_card_layout(fixed)
-            if not want_wide and len(fixed.strip()) < 36 and "\n" not in fixed and (now - self._first_delta_ts) < 0.35:
+            if not want_wide and (now - self._first_delta_ts) < 0.35:
                 return
 
             self.flow_status = AI_CARD_STATUS_INPUTING
@@ -2030,7 +2043,7 @@ class BotChatHandler:
                 fn_args = str(fn.get("arguments") or "{}")
                 if card is not None:
                     hint = TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…")
-                    card.mark_tool_used(status_text=hint)
+                    card.mark_tool_used(tool_name=fn_name, status_text=hint)
                     card.set_status(hint)
                 result = self._execute_tool(user_id, fn_name, fn_args)
                 if card is not None:

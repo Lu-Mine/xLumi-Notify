@@ -570,22 +570,32 @@ class TestStreamingAICard(unittest.TestCase):
         s_tbl = sanitize_streaming_markdown("汇总如下：\n| 项目 | 状态 |")
         self.assertEqual(s_tbl, "汇总如下：")
 
-        # Short plain reply detection for native text bubble routing
+        # Short plain reply detection for native text bubble routing (allows 1-3 short plain lines)
         self.assertTrue(is_short_plain_reply("在的，有什么需要？"))
-        self.assertTrue(is_short_plain_reply("好的，已收到。"))
-        self.assertFalse(is_short_plain_reply("第一行\n第二行"))
+        self.assertTrue(is_short_plain_reply("你好，我在。\n需要什么直接说。"))
+        self.assertFalse(is_short_plain_reply("第一行\n第二行\n第三行\n第四行"))
         self.assertFalse(is_short_plain_reply("**加粗标题**"))
         self.assertFalse(is_short_plain_reply("> 引用结论"))
         self.assertFalse(
-            is_short_plain_reply("这是一句明显超过了四十五个字符长度限制的普通文本回复，应当自动升级为钉钉 AI 流式对话卡片来进行清晰展示。")
+            is_short_plain_reply(
+                "这是一句明显超过了单行视觉宽度上限的普通文本回复，应当自动升级为钉钉 AI 流式对话卡片来进行清晰展示。"
+            )
         )
 
-        # Dynamic width heuristics: short replies stay compact; tables/code/long prose widen
+        # Dynamic width heuristics: short multi-line lists stay narrow; tables/code/wide lines widen
         self.assertFalse(needs_wide_card_layout("已清空当前对话上下文。"))
-        self.assertFalse(needs_wide_card_layout("你好，随时待命。"))
+        self.assertFalse(
+            needs_wide_card_layout(
+                "你好，我在。需要什么直接说，例如：\n\n"
+                "- 查询服务健康、备份和部署\n"
+                "- 查询项目清单或修改状态\n"
+                "- 查询钉钉待办或新建待办\n"
+                "- 查阅知识库设计规范"
+            )
+        )
         self.assertTrue(needs_wide_card_layout("| 项目 | 状态 |\n| --- | --- |\n| xLumi | 正常 |"))
         self.assertTrue(needs_wide_card_layout("命令：\n```bash\necho ok\n```"))
-        self.assertTrue(needs_wide_card_layout("这是一段较长的说明文字。" * 12))
+        self.assertTrue(needs_wide_card_layout("这是一段较长的说明文字。" * 25))
 
     def test_streaming_card_throttling_tool_links_and_finalize(self) -> None:
         recorded_http: list[dict[str, Any]] = []
