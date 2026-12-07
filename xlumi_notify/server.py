@@ -91,6 +91,10 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.server.engine.get_health_payload())
             return
 
+        if route == "/bot/callback":
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
         if route == "/api/v1/status":
             try:
                 authenticate_admin(self._headers_lower(), self.server.engine.config)
