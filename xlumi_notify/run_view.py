@@ -233,7 +233,7 @@ class GitHubRunClient:
         )
         return f"{header}.{payload}.{_b64u_encode(proc.stdout)}"
 
-    def _gh_json(self, path: str, token: str, *, method: str = "GET") -> dict[str, Any]:
+    def _gh_json(self, path: str, token: str, *, method: str = "GET") -> Any:
         url = f"{self._api_base}{path}"
         req = urllib.request.Request(
             url=url,
@@ -246,7 +246,18 @@ class GitHubRunClient:
             },
         )
         with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return json.loads(raw) if raw else {}
+
+    def _gh_json_with_retry(self, path: str, *, method: str = "GET") -> Any:
+        token = self._get_installation_token(force_refresh=False)
+        try:
+            return self._gh_json(path, token, method=method)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                token = self._get_installation_token(force_refresh=True)
+                return self._gh_json(path, token, method=method)
+            raise
 
     def _get_installation_token(self, *, force_refresh: bool = False) -> str:
         with self._lock:
@@ -402,6 +413,173 @@ class GitHubRunClient:
             "duration": _calc_duration_seconds(started_at, updated_at),
             "html_url": str(run_data.get("html_url") or f"https://github.com/{repo}/actions/runs/{run_id}"),
             "jobs": jobs_out,
+        }
+
+    def fetch_repo_activity(self, repo: str, *, limit: int = 5) -> dict[str, Any]:
+        """Fetch recent commits, Actions runs, open PRs, and open issues for a repo.
+
+        Gracefully degrades individual sections when the GitHub App lacks optional scopes
+        (e.g. contents/issues/pull_requests read on private repos).
+        """
+        per_page = max(1, min(15, int(limit)))
+        warnings: list[str] = []
+
+        # 1. Recent Actions workflow runs
+        workflow_runs: list[dict[str, Any]] = []
+        raw_runs: list[dict[str, Any]] = []
+        try:
+            runs_resp = self._gh_json_with_retry(f"/repos/{repo}/actions/runs?per_page={per_page}")
+            if isinstance(runs_resp, dict) and isinstance(runs_resp.get("workflow_runs"), list):
+                raw_runs = [r for r in runs_resp["workflow_runs"] if isinstance(r, dict)]
+            for r in raw_runs[:per_page]:
+                head_commit = r.get("head_commit") if isinstance(r.get("head_commit"), dict) else {}
+                msg = str(head_commit.get("message") or r.get("display_title") or "").strip().splitlines()[0] if (
+                    head_commit.get("message") or r.get("display_title")
+                ) else ""
+                workflow_runs.append(
+                    {
+                        "run_id": r.get("id"),
+                        "name": str(r.get("name") or ""),
+                        "branch": str(r.get("head_branch") or ""),
+                        "status": str(r.get("status") or ""),
+                        "conclusion": str(r.get("conclusion") or r.get("status") or ""),
+                        "commit_sha": str(r.get("head_sha") or "")[:7],
+                        "commit_message": msg[:120],
+                        "updated_at": str(r.get("updated_at") or ""),
+                        "html_url": str(r.get("html_url") or ""),
+                    }
+                )
+        except urllib.error.HTTPError as exc:
+            warnings.append(f"actions_runs: HTTP {exc.code}")
+
+        # 2. Recent commits (fallback to head_commit from workflow runs if 403 on private repo)
+        commits: list[dict[str, Any]] = []
+        commits_source = "commits_api"
+        try:
+            commits_resp = self._gh_json_with_retry(f"/repos/{repo}/commits?per_page={per_page}")
+            if isinstance(commits_resp, list):
+                for c in commits_resp[:per_page]:
+                    if not isinstance(c, dict):
+                        continue
+                    commit_obj = c.get("commit") if isinstance(c.get("commit"), dict) else {}
+                    author_obj = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+                    gh_author = c.get("author") if isinstance(c.get("author"), dict) else {}
+                    raw_msg = str(commit_obj.get("message") or "").strip()
+                    first_line = raw_msg.splitlines()[0] if raw_msg else ""
+                    commits.append(
+                        {
+                            "sha": str(c.get("sha") or "")[:7],
+                            "message": first_line[:140],
+                            "author": str(gh_author.get("login") or author_obj.get("name") or ""),
+                            "date": str(author_obj.get("date") or ""),
+                            "html_url": str(c.get("html_url") or ""),
+                        }
+                    )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                commits_source = "workflow_runs_fallback"
+                warnings.append("commits: 403（私有仓库需 GitHub App 开启 contents:read，已从近期 Actions 记录提取提交摘要）")
+                seen_shas: set[str] = set()
+                for r in raw_runs:
+                    sha = str(r.get("head_sha") or "")[:7]
+                    if not sha or sha in seen_shas:
+                        continue
+                    seen_shas.add(sha)
+                    hc = r.get("head_commit") if isinstance(r.get("head_commit"), dict) else {}
+                    hc_author = hc.get("author") if isinstance(hc.get("author"), dict) else {}
+                    raw_msg = str(hc.get("message") or r.get("display_title") or "").strip()
+                    commits.append(
+                        {
+                            "sha": sha,
+                            "message": (raw_msg.splitlines()[0] if raw_msg else "")[:140],
+                            "author": str(hc_author.get("name") or ""),
+                            "date": str(hc.get("timestamp") or r.get("updated_at") or ""),
+                            "html_url": f"https://github.com/{repo}/commit/{sha}",
+                        }
+                    )
+                    if len(commits) >= per_page:
+                        break
+            else:
+                warnings.append(f"commits: HTTP {exc.code}")
+
+        # 3. Open PRs
+        open_prs: list[dict[str, Any]] = []
+        try:
+            prs_resp = self._gh_json_with_retry(f"/repos/{repo}/pulls?state=open&per_page={per_page}")
+            if isinstance(prs_resp, list):
+                for pr in prs_resp[:per_page]:
+                    if not isinstance(pr, dict):
+                        continue
+                    user_obj = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+                    open_prs.append(
+                        {
+                            "number": pr.get("number"),
+                            "title": str(pr.get("title") or "")[:140],
+                            "author": str(user_obj.get("login") or ""),
+                            "draft": bool(pr.get("draft", False)),
+                            "updated_at": str(pr.get("updated_at") or ""),
+                            "html_url": str(pr.get("html_url") or ""),
+                        }
+                    )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                warnings.append("open_prs: 403（私有仓库需 GitHub App 开启 pull_requests:read）")
+            else:
+                warnings.append(f"open_prs: HTTP {exc.code}")
+
+        # 4. Open issues (excluding PRs)
+        open_issues: list[dict[str, Any]] = []
+        try:
+            issues_resp = self._gh_json_with_retry(f"/repos/{repo}/issues?state=open&per_page={min(30, per_page * 2)}")
+            if isinstance(issues_resp, list):
+                for iss in issues_resp:
+                    if not isinstance(iss, dict) or "pull_request" in iss:
+                        continue
+                    user_obj = iss.get("user") if isinstance(iss.get("user"), dict) else {}
+                    labels = [
+                        str(lb.get("name") or "")
+                        for lb in (iss.get("labels") or [])
+                        if isinstance(lb, dict) and lb.get("name")
+                    ]
+                    open_issues.append(
+                        {
+                            "number": iss.get("number"),
+                            "title": str(iss.get("title") or "")[:140],
+                            "author": str(user_obj.get("login") or ""),
+                            "labels": labels[:5],
+                            "updated_at": str(iss.get("updated_at") or ""),
+                            "html_url": str(iss.get("html_url") or ""),
+                        }
+                    )
+                    if len(open_issues) >= per_page:
+                        break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                warnings.append("open_issues: 403（私有仓库需 GitHub App 开启 issues:read）")
+            else:
+                warnings.append(f"open_issues: HTTP {exc.code}")
+
+        return {
+            "repo": repo,
+            "commits_source": commits_source,
+            "commits": commits,
+            "workflow_runs": workflow_runs,
+            "open_prs": open_prs,
+            "open_issues": open_issues,
+            "warnings": warnings,
+        }
+
+    def rerun_workflow_run(self, repo: str, run_id: int, *, failed_only: bool = True) -> dict[str, Any]:
+        """Trigger rerun of a workflow run (or failed jobs only) via GitHub Actions API."""
+        suffix = "rerun-failed-jobs" if failed_only else "rerun"
+        path = f"/repos/{repo}/actions/runs/{int(run_id)}/{suffix}"
+        self._gh_json_with_retry(path, method="POST")
+        return {
+            "ok": True,
+            "repo": repo,
+            "run_id": int(run_id),
+            "mode": suffix,
+            "html_url": f"https://github.com/{repo}/actions/runs/{int(run_id)}",
         }
 
 

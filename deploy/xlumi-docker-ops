@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Strict whitelist wrapper for xLumi-Notify controlled Docker operations.
+# Installed as root:root 0755 at /usr/local/bin/xlumi-docker-ops.
+set -euo pipefail
+
+ALLOWED_CONTAINERS=("magpie" "wb2api" "mihomo")
+
+is_allowed_container() {
+  local target="$1"
+  for c in "${ALLOWED_CONTAINERS[@]}"; do
+    if [ "$target" = "$c" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$#" -lt 2 ]; then
+  echo "Usage: $0 <inspect|logs|restart> <container> [args...]" >&2
+  exit 2
+fi
+
+ACTION="$1"
+shift
+
+case "$ACTION" in
+  inspect)
+    TARGETS=()
+    for name in "$@"; do
+      if ! is_allowed_container "$name"; then
+        echo "Container not whitelisted: $name" >&2
+        exit 3
+      fi
+      TARGETS+=("$name")
+    done
+    exec /usr/bin/docker inspect "${TARGETS[@]}"
+    ;;
+  logs)
+    CONTAINER="$1"
+    LINES="${2:-50}"
+    if ! is_allowed_container "$CONTAINER"; then
+      echo "Container not whitelisted: $CONTAINER" >&2
+      exit 3
+    fi
+    if ! [[ "$LINES" =~ ^[0-9]+$ ]]; then
+      echo "Invalid lines value: $LINES" >&2
+      exit 2
+    fi
+    if [ "$LINES" -lt 1 ]; then
+      LINES=1
+    elif [ "$LINES" -gt 500 ]; then
+      LINES=500
+    fi
+    exec /usr/bin/docker logs --tail "$LINES" --timestamps "$CONTAINER"
+    ;;
+  restart)
+    if [ "$#" -ne 1 ]; then
+      echo "restart accepts exactly one container" >&2
+      exit 2
+    fi
+    CONTAINER="$1"
+    if ! is_allowed_container "$CONTAINER"; then
+      echo "Container not whitelisted: $CONTAINER" >&2
+      exit 3
+    fi
+    exec /usr/bin/docker restart "$CONTAINER"
+    ;;
+  *)
+    echo "Action not allowed: $ACTION" >&2
+    exit 2
+    ;;
+esac

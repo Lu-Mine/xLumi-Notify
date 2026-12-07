@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from xlumi_notify.config import ConfigError, load_config
@@ -84,6 +87,55 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.dingtalk.mode, "app_oto")
             self.assertEqual(cfg.dingtalk.robot_code, "ding_test_key")
             self.assertEqual(cfg.dingtalk.oto_user_ids, ("manager1234",))
+
+    def test_projects_config_loading_and_validation(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg = load_config(env_file=None, dev_mode=True)
+            by_id = {p.project_id: p for p in cfg.projects}
+            self.assertIn("etscaper", by_id)
+            self.assertIn("infra", by_id)
+            nginx_units = {u.unit: u.allow_restart for u in by_id["infra"].systemd_units}
+            self.assertFalse(nginx_units["nginx.service"])
+            self.assertTrue(nginx_units["wb2api-lightcone-socks.service"])
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "bad_sources.json"
+            bad_path.write_text(
+                json.dumps(
+                    {
+                        "projects": [
+                            {
+                                "project_id": "demo",
+                                "name": "Demo",
+                                "log_paths": ["/var/log/../etc/shadow"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ConfigError):
+                    load_config(config_path=str(bad_path), env_file=None, dev_mode=True)
+
+            bad_unit = Path(td) / "bad_unit.json"
+            bad_unit.write_text(
+                json.dumps(
+                    {
+                        "projects": [
+                            {
+                                "project_id": "demo",
+                                "name": "Demo",
+                                "systemd_units": ["bad;rm -rf /"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ConfigError):
+                    load_config(config_path=str(bad_unit), env_file=None, dev_mode=True)
 
 
 if __name__ == "__main__":

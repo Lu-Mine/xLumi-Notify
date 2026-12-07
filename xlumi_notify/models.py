@@ -17,6 +17,36 @@ class GitHubRepoRule:
 
 
 @dataclass(frozen=True)
+class SystemdUnitConfig:
+    unit: str
+    allow_restart: bool = False
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class DockerContainerConfig:
+    name: str
+    allow_restart: bool = False
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ProjectRuntimeConfig:
+    project_id: str
+    name: str
+    github_repo: str | None = None
+    default_branch: str | None = None
+    site_url: str | None = None
+    systemd_units: tuple[SystemdUnitConfig, ...] = ()
+    docker_containers: tuple[DockerContainerConfig, ...] = ()
+    health_urls: tuple[str, ...] = ()
+    log_paths: tuple[str, ...] = ()
+    wiki_folder: str | None = None
+    todo_prefix: str | None = None
+    monitor_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SourceConfig:
     source_id: str
     token: str
@@ -72,6 +102,7 @@ class AppConfig:
     display_tz_offset_hours: int = 8
     github_webhook_secret: str = ""
     github_repos: tuple[GitHubRepoRule, ...] = ()
+    projects: tuple[ProjectRuntimeConfig, ...] = ()
     public_base_url: str = ""
     github_app_id: str = ""
     github_app_installation_id: str = ""

@@ -84,5 +84,183 @@
       "runbook_hint": "SSH lumine-ecs 检查 systemctl status etscaper.service 与 /www/wwwlogs/etscaper-app-error.log",
       "action_url": "https://ets.xlumi.cn"
     }
+  ],
+  "projects": [
+    {
+      "project_id": "xlumi",
+      "name": "xLumi",
+      "github_repo": "Lu-Mine/xLumi",
+      "default_branch": "main",
+      "site_url": "https://xlumi.cn",
+      "systemd_units": [
+        { "unit": "xlumi.service", "allow_restart": true, "description": "xLumi Next.js 主站" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:3500/healthz", "https://xlumi.cn/healthz"],
+      "log_paths": ["/www/wwwlogs/xlumi.cn.error.log"],
+      "todo_prefix": "[xLumi]"
+    },
+    {
+      "project_id": "xlumi-id",
+      "name": "xLumi-ID",
+      "github_repo": "Lu-Mine/xLumi-ID",
+      "default_branch": "main",
+      "site_url": "https://id.xlumi.cn",
+      "systemd_units": [
+        { "unit": "xlumi-id.service", "allow_restart": true, "description": "xLumi ID 统一身份认证" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:3100/healthz", "https://id.xlumi.cn/"],
+      "log_paths": ["/www/wwwlogs/id.xlumi.cn.error.log"],
+      "wiki_folder": "xLumi-ID",
+      "todo_prefix": "[xLumi-ID]"
+    },
+    {
+      "project_id": "xlumi-notify",
+      "name": "xLumi-Notify",
+      "github_repo": "Lu-Mine/xLumi-Notify",
+      "default_branch": "main",
+      "site_url": "https://n0t1fy.xlumi.cn",
+      "systemd_units": [
+        { "unit": "xlumi-notify.service", "allow_restart": false, "description": "通知与 Lumi 机器人服务（避免自杀式重启）" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:8787/healthz", "https://n0t1fy.xlumi.cn/healthz"],
+      "log_paths": ["/www/wwwlogs/n0t1fy.xlumi.cn.error.log"],
+      "wiki_folder": "xLumi-Notify",
+      "todo_prefix": "[xLumi-Notify]"
+    },
+    {
+      "project_id": "etscaper",
+      "name": "ETScaper",
+      "github_repo": "Lu-Mine/ETScaper",
+      "default_branch": "master",
+      "site_url": "https://ets.xlumi.cn",
+      "systemd_units": [
+        { "unit": "etscaper.service", "allow_restart": true, "description": "ETScaper FastAPI 服务" },
+        { "unit": "etscaper-heartbeat.timer", "allow_restart": false, "description": "ETScaper 心跳定时器" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:8010/healthz", "https://ets.xlumi.cn/healthz"],
+      "log_paths": ["/www/wwwlogs/etscaper-app-error.log", "/www/wwwlogs/etscaper-app.log"],
+      "wiki_folder": "ETScaper",
+      "todo_prefix": "[ETScaper]",
+      "monitor_ids": ["etscaper-health"]
+    },
+    {
+      "project_id": "polumix",
+      "name": "Polumix",
+      "github_repo": "Lu-Mine/polumix",
+      "default_branch": "master",
+      "site_url": "https://plm.xlumi.cn",
+      "systemd_units": [
+        { "unit": "plm.service", "allow_restart": true, "description": "Polumix Next.js 服务" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:3400/healthz", "https://plm.xlumi.cn/"],
+      "log_paths": ["/www/wwwlogs/plm.xlumi.cn.error.log"],
+      "wiki_folder": "Polumix",
+      "todo_prefix": "[Polumix]"
+    },
+    {
+      "project_id": "synconym",
+      "name": "Synconym",
+      "github_repo": "Lu-Mine/Synconym",
+      "default_branch": "master",
+      "site_url": "https://syn.xlumi.cn",
+      "systemd_units": [
+        { "unit": "syn.service", "allow_restart": true, "description": "Synconym 实时游戏服务" }
+      ],
+      "docker_containers": [],
+      "health_urls": ["http://127.0.0.1:3200/healthz", "https://syn.xlumi.cn/healthz"],
+      "log_paths": ["/www/wwwlogs/syn.xlumi.cn.error.log"],
+      "wiki_folder": "Synconym",
+      "todo_prefix": "[Synconym]"
+    },
+    {
+      "project_id": "iykyk",
+      "name": "IYKYK",
+      "github_repo": "Lu-Mine/IYKYK",
+      "default_branch": "main",
+      "site_url": "https://iykyk.xlumi.cn",
+      "systemd_units": [],
+      "docker_containers": [],
+      "health_urls": [],
+      "log_paths": ["/www/wwwlogs/iykyk.xlumi.cn.error.log"],
+      "wiki_folder": "IYKYK",
+      "todo_prefix": "[IYKYK]"
+    },
+    {
+      "project_id": "orrery",
+      "name": "Orrery",
+      "github_repo": "Lu-Mine/Orrery",
+      "default_branch": "main",
+      "site_url": "https://hbd.xlumi.cn",
+      "systemd_units": [],
+      "docker_containers": [],
+      "health_urls": [],
+      "log_paths": ["/www/wwwlogs/hbd.xlumi.cn.error.log"],
+      "wiki_folder": "Orrery",
+      "todo_prefix": "[Orrery]"
+    },
+    {
+      "project_id": "lumetry",
+      "name": "Lumetry",
+      "github_repo": "Lu-Mine/Lumetry",
+      "default_branch": "main",
+      "wiki_folder": "Lumetry",
+      "todo_prefix": "[Lumetry]"
+    },
+    {
+      "project_id": "melux",
+      "name": "MeluX",
+      "github_repo": "Lu-Mine/MeluX",
+      "default_branch": "main",
+      "wiki_folder": "MeluX",
+      "todo_prefix": "[MeluX]"
+    },
+    {
+      "project_id": "lumedia",
+      "name": "Lumedia",
+      "github_repo": "Lu-Mine/Lumedia",
+      "default_branch": "master",
+      "wiki_folder": "Lumedia",
+      "todo_prefix": "[Lumedia]"
+    },
+    {
+      "project_id": "lumc-s2",
+      "name": "LuMC-S2",
+      "github_repo": "Lu-Mine/LuMC-S2",
+      "default_branch": "master",
+      "todo_prefix": "[LuMC-S2]"
+    },
+    {
+      "project_id": "piopt",
+      "name": "PiOpt",
+      "github_repo": "Lu-Mine/PiOpt",
+      "default_branch": "main",
+      "wiki_folder": "PiOpt",
+      "todo_prefix": "[PiOpt]"
+    },
+    {
+      "project_id": "infra",
+      "name": "基础设施与网关",
+      "github_repo": "Lu-Mine/workbuddy2api-panel",
+      "default_branch": "main",
+      "site_url": "https://api.xlumi.cn",
+      "systemd_units": [
+        { "unit": "nginx.service", "allow_restart": false, "description": "Nginx 反向代理（高危基础服务，禁止机器人直接重启）" },
+        { "unit": "wb2api-lightcone-socks.service", "allow_restart": true, "description": "Lightcone SOCKS5 隧道" },
+        { "unit": "wb2api-lightcone-http.service", "allow_restart": true, "description": "Lightcone HTTP 代理" }
+      ],
+      "docker_containers": [
+        { "name": "magpie", "allow_restart": true, "description": "Magpie AI 网关容器" },
+        { "name": "wb2api", "allow_restart": true, "description": "WorkBuddy2API 面板容器" },
+        { "name": "mihomo", "allow_restart": true, "description": "Mihomo 出站代理容器" }
+      ],
+      "health_urls": ["http://127.0.0.1:8318/healthz"],
+      "log_paths": ["/www/wwwlogs/api.xlumi.cn.error.log", "/www/wwwlogs/magpie-catalog-error.log"],
+      "wiki_folder": "基础设施与网关"
+    }
   ]
 }

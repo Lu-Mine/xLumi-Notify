@@ -1,0 +1,21 @@
+// Least-privilege Polkit rule for xLumi-Notify (User=deploy).
+// Allows restarting ONLY explicitly whitelisted business systemd units.
+// High-risk base services (nginx.service, sshd.service, xlumi-notify.service) are excluded.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "deploy") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        var allowedUnits = [
+            "xlumi.service",
+            "xlumi-id.service",
+            "etscaper.service",
+            "plm.service",
+            "syn.service",
+            "wb2api-lightcone-socks.service",
+            "wb2api-lightcone-http.service"
+        ];
+        if (verb === "restart" && allowedUnits.indexOf(unit) !== -1) {
+            return polkit.Result.YES;
+        }
+    }
+});

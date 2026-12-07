@@ -5,9 +5,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
-from .models import AppConfig, DingTalkConfig, GitHubRepoRule, MonitorConfig, SourceConfig
+from .models import (
+    AppConfig,
+    DingTalkConfig,
+    DockerContainerConfig,
+    GitHubRepoRule,
+    MonitorConfig,
+    ProjectRuntimeConfig,
+    SourceConfig,
+    SystemdUnitConfig,
+)
+
+_PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.-]+\.(service|timer|socket)$")
+_DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class ConfigError(ValueError):
@@ -97,6 +112,123 @@ def _resolve_config_path(explicit_path: str | None, *, dev_mode: bool) -> Path:
     if example.is_file() and _env_str("DINGTALK_MODE", "mock") == "mock":
         return example
     return prod_default
+
+
+def _parse_projects_config(raw_projects: Any) -> tuple[ProjectRuntimeConfig, ...]:
+    if raw_projects is None:
+        return ()
+    if not isinstance(raw_projects, list):
+        raise ConfigError("projects in sources.json must be a JSON array")
+
+    projects: list[ProjectRuntimeConfig] = []
+    seen_ids: set[str] = set()
+    for item in raw_projects:
+        if not isinstance(item, dict):
+            raise ConfigError(f"Invalid project entry (must be object): {item!r}")
+        project_id = str(item.get("project_id") or "").strip().lower()
+        if not project_id or not _PROJECT_ID_RE.match(project_id):
+            raise ConfigError(f"Invalid project_id in projects: {item.get('project_id')!r}")
+        if project_id in seen_ids:
+            raise ConfigError(f"Duplicate project_id in projects: {project_id!r}")
+        seen_ids.add(project_id)
+
+        name = str(item.get("name") or project_id).strip()
+        github_repo = str(item.get("github_repo") or "").strip() or None
+        if github_repo and not _GITHUB_REPO_RE.match(github_repo):
+            raise ConfigError(f"Invalid github_repo for project {project_id!r}: {github_repo!r}")
+        default_branch = str(item.get("default_branch") or "").strip() or None
+        site_url = str(item.get("site_url") or "").strip() or None
+        if site_url and not (site_url.startswith("http://") or site_url.startswith("https://")):
+            raise ConfigError(f"Invalid site_url for project {project_id!r}: {site_url!r}")
+
+        units: list[SystemdUnitConfig] = []
+        raw_units = item.get("systemd_units") or []
+        if not isinstance(raw_units, list):
+            raise ConfigError(f"systemd_units must be a list for project {project_id!r}")
+        for u in raw_units:
+            if isinstance(u, str):
+                unit_name = u.strip()
+                allow_restart = False
+                desc = ""
+            elif isinstance(u, dict):
+                unit_name = str(u.get("unit") or u.get("name") or "").strip()
+                allow_restart = bool(u.get("allow_restart", False))
+                desc = str(u.get("description") or "").strip()
+            else:
+                raise ConfigError(f"Invalid systemd_units item for project {project_id!r}: {u!r}")
+            if unit_name and "." not in unit_name:
+                unit_name = f"{unit_name}.service"
+            if not unit_name or not _SYSTEMD_UNIT_RE.match(unit_name):
+                raise ConfigError(f"Invalid systemd unit name for project {project_id!r}: {unit_name!r}")
+            units.append(SystemdUnitConfig(unit=unit_name, allow_restart=allow_restart, description=desc))
+
+        containers: list[DockerContainerConfig] = []
+        raw_containers = item.get("docker_containers") or []
+        if not isinstance(raw_containers, list):
+            raise ConfigError(f"docker_containers must be a list for project {project_id!r}")
+        for c in raw_containers:
+            if isinstance(c, str):
+                cname = c.strip()
+                allow_restart = False
+                desc = ""
+            elif isinstance(c, dict):
+                cname = str(c.get("name") or c.get("container") or "").strip()
+                allow_restart = bool(c.get("allow_restart", False))
+                desc = str(c.get("description") or "").strip()
+            else:
+                raise ConfigError(f"Invalid docker_containers item for project {project_id!r}: {c!r}")
+            if not cname or not _DOCKER_NAME_RE.match(cname):
+                raise ConfigError(f"Invalid docker container name for project {project_id!r}: {cname!r}")
+            containers.append(DockerContainerConfig(name=cname, allow_restart=allow_restart, description=desc))
+
+        health_urls: list[str] = []
+        raw_urls = item.get("health_urls") or []
+        if not isinstance(raw_urls, list):
+            raise ConfigError(f"health_urls must be a list for project {project_id!r}")
+        for raw_u in raw_urls:
+            u_str = str(raw_u or "").strip()
+            if not u_str:
+                continue
+            if not (u_str.startswith("http://") or u_str.startswith("https://")):
+                raise ConfigError(f"Invalid health_url for project {project_id!r}: {u_str!r}")
+            health_urls.append(u_str)
+
+        log_paths: list[str] = []
+        raw_logs = item.get("log_paths") or []
+        if not isinstance(raw_logs, list):
+            raise ConfigError(f"log_paths must be a list for project {project_id!r}")
+        for raw_lp in raw_logs:
+            lp = str(raw_lp or "").strip()
+            if not lp:
+                continue
+            if not lp.startswith("/") or ".." in Path(lp).parts:
+                raise ConfigError(f"Invalid log_path for project {project_id!r}: {lp!r} (must be absolute without '..')")
+            log_paths.append(lp)
+
+        wiki_folder = str(item.get("wiki_folder") or "").strip() or None
+        todo_prefix = str(item.get("todo_prefix") or "").strip() or None
+        raw_monitors = item.get("monitor_ids") or []
+        if not isinstance(raw_monitors, list):
+            raise ConfigError(f"monitor_ids must be a list for project {project_id!r}")
+        monitor_ids = tuple(str(m).strip() for m in raw_monitors if str(m).strip())
+
+        projects.append(
+            ProjectRuntimeConfig(
+                project_id=project_id,
+                name=name,
+                github_repo=github_repo,
+                default_branch=default_branch,
+                site_url=site_url,
+                systemd_units=tuple(units),
+                docker_containers=tuple(containers),
+                health_urls=tuple(health_urls),
+                log_paths=tuple(log_paths),
+                wiki_folder=wiki_folder,
+                todo_prefix=todo_prefix,
+                monitor_ids=monitor_ids,
+            )
+        )
+    return tuple(projects)
 
 
 def load_config(
@@ -205,6 +337,8 @@ def load_config(
             )
         )
 
+    projects = _parse_projects_config(raw.get("projects"))
+
     webhook_url = _env_str("DINGTALK_WEBHOOK_URL") or None
     dingtalk_secret = _env_str("DINGTALK_SECRET") or None
     dingtalk_keyword = _env_str("DINGTALK_KEYWORD") or None
@@ -280,6 +414,7 @@ def load_config(
         display_tz_offset_hours=_env_int("XLUMI_NOTIFY_TZ_OFFSET_HOURS", 8),
         github_webhook_secret=github_secret,
         github_repos=tuple(github_repos),
+        projects=projects,
         public_base_url=_env_str("XLUMI_NOTIFY_PUBLIC_BASE_URL").rstrip("/"),
         github_app_id=_env_str("GITHUB_APP_ID"),
         github_app_installation_id=_env_str("GITHUB_APP_INSTALLATION_ID"),

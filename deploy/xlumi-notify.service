@@ -1,18 +1,22 @@
 [Unit]
-Description=xLumi Notify (GitHub deploy & backup watchdog -> DingTalk)
+Description=xLumi Notify Service
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=notify
-Group=notify
+User=deploy
+Group=deploy
+SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/xlumi-notify
-EnvironmentFile=/etc/xlumi-notify/env
-ExecStart=/usr/bin/python3 -m xlumi_notify serve --config /etc/xlumi-notify/sources.json --env-file ""
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/var/lib/xlumi-notify/.env
+ExecStart=/usr/bin/python3 -m xlumi_notify serve --config /var/lib/xlumi-notify/sources.json --env-file ""
 Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
+RestartSec=3
+MemoryHigh=96M
+MemoryMax=128M
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/xlumi-notify
