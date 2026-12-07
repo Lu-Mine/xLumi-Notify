@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import hmac
 import re
 from typing import Any
@@ -231,3 +232,65 @@ def parse_unified_event(
         meta=meta,
         monitor_id=monitor_id,
     )
+
+
+DSM_EVENT_TYPE = "service.dsm_alert"
+
+
+def parse_dsm_alert(
+    payload: Any,
+    source: SourceConfig,
+    clock: Clock,
+) -> NormalizedEvent:
+    """Normalize a DSM (Synology) custom-webhook POST as one NAS alert event.
+
+    DSM 的自定义 Webhook 只能发它自己的模板体（`@@TEXT@@` 之类的占位符替换完就是一个
+    纯文本/JSON），既没有事件 id 也没有稳定字段，所以这里按文本内容自己造键：
+    同一条告警重复推送会落到同一个 key 上被去重，措辞变了就是新告警。
+    """
+    if not isinstance(payload, dict):
+        raise ValidationError("DSM payload must be a JSON object")
+
+    if not _matches_pattern(DSM_EVENT_TYPE, source.allowed_event_types):
+        raise ForbiddenError(
+            f"Source {source.source_id!r} is not allowed to emit event_type {DSM_EVENT_TYPE!r}"
+        )
+
+    text = ""
+    for key in ("text", "content", "message", "summary"):
+        candidate = payload.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            text = candidate.strip()
+            break
+    if not text:
+        raise ValidationError("text is required and must be a non-empty string")
+
+    summary = _clean_single_line(text, 500)
+    if not summary:
+        raise ValidationError("text is required and must be a non-empty string")
+
+    raw_title = payload.get("title")
+    title = _clean_single_line(raw_title, 120) if isinstance(raw_title, str) else ""
+    if not title:
+        title = "NAS 告警"
+
+    digest = hashlib.sha1(summary.encode("utf-8")).hexdigest()[:16]
+    url = _validate_url(payload.get("url"), "url")
+    meta: dict[str, Any] = {"project_id": "nas", "kind": "dsm"}
+    origin = payload.get("source")
+    if isinstance(origin, str) and origin.strip():
+        meta["source"] = _clean_single_line(origin, 40)
+
+    return NormalizedEvent(
+        source_id=source.source_id,
+        event_key=f"dsm:{digest}",
+        event_type=DSM_EVENT_TYPE,
+        environment="prod",
+        severity="warning",
+        title=title,
+        summary=summary,
+        occurred_at=format_iso_datetime(clock.now()),
+        url=url,
+        meta=meta,
+    )
+

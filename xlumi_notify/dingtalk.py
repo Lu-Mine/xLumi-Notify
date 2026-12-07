@@ -835,6 +835,28 @@ def _style_wb2api(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     )
 
 
+def _style_dsm(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """NAS（DSM）原生告警：正文是 DSM 自己写的一句话，不套探活那套状态码字段。"""
+    project = _meta_str(event.meta, "project_id")
+    origin = _meta_str(event.meta, "source")
+    return CardLayout(
+        header_color="orange",
+        type_icon_key="status-warn",
+        label="NAS 告警",
+        header_title=_with_suffix("NAS 告警", "" if project == "-" else project),
+        headline=_escape_md_inline(event.summary),
+        source_label="NAS",
+        grid_items=(
+            ("cat-info", "状态", "告警"),
+            ("cat-layers", "项目", project),
+            ("cat-source", "来源", origin),
+            ("cat-clock", "时间", ctx.time_label),
+        ),
+        detail_item=("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
 def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     """Fallback for unregistered event types: readable severity layout, never the raw type string."""
     header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
@@ -883,6 +905,7 @@ TYPE_STYLES: dict[str, TypeStyle] = {
     "service.down": TypeStyle("服务", _style_service),
     "service.up": TypeStyle("服务", _style_service),
     "service.cert_expiring": TypeStyle("服务", _style_service),
+    "service.dsm_alert": TypeStyle("NAS", _style_dsm),
     "task": TypeStyle("任务", _style_task),
     "task.finished": TypeStyle("任务", _style_task),
     "task.failed": TypeStyle("任务", _style_task),

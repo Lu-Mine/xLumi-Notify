@@ -191,6 +191,38 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, resp)
             return
 
+        if route == "/api/v1/dsm":
+            raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
+            if raw_body is None:
+                return
+            text_body = raw_body.decode("utf-8", errors="replace").strip()
+            try:
+                payload = json.loads(text_body) if text_body else {}
+            except json.JSONDecodeError:
+                # DSM 的模板体也可能是一段纯文本，原样当告警正文处理。
+                payload = {"text": text_body}
+            try:
+                status_code, resp = self.server.engine.handle_dsm_alert(
+                    headers=headers,
+                    payload=payload,
+                )
+            except AuthError as exc:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "detail": str(exc)})
+                return
+            except ForbiddenError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
+                return
+            except ValidationError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)})
+                return
+            except Exception:
+                logger.exception("Unexpected error in /api/v1/dsm")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"})
+                return
+
+            self._send_json(status_code, resp)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
 

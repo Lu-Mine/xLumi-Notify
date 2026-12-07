@@ -28,6 +28,7 @@ from .dingtalk import (
 )
 from .events import (
     authenticate_source,
+    parse_dsm_alert,
     parse_unified_event,
 )
 from .github import parse_github_webhook, verify_github_signature
@@ -254,6 +255,28 @@ class NotifyEngine:
                 "delivery_id": result.delivery_id,
                 "reason": result.reason,
                 "monitor_state": result.monitor_state,
+                "event_key": event.event_key,
+            },
+        )
+
+    def handle_dsm_alert(
+        self,
+        *,
+        headers: dict[str, str],
+        payload: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """DSM 自定义 Webhook 的落点：不要求调用方按事件契约拼 body。"""
+        source = authenticate_source(headers, self.config)
+        event = parse_dsm_alert(payload, source, self.clock)
+        result = self.ingest_normalized_event(event)
+        http_status = 200 if result.status in ("duplicate", "suppressed") else 202
+        return (
+            http_status,
+            {
+                "status": result.status,
+                "event_id": result.event_id,
+                "delivery_id": result.delivery_id,
+                "reason": result.reason,
                 "event_key": event.event_key,
             },
         )
