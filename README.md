@@ -19,6 +19,7 @@
 3. **自有项目统一事件接口 (`POST /api/v1/events`)**
    - 来源使用 `Authorization: Bearer <token>` 或 `X-Source-Token` 认证，按 `allowed_event_types` / `allowed_monitors` 隔离权限，业务项目不接触钉钉凭据。
    - 严格拒绝携带 `body`、`raw_log`、`otp`、`password`、`cookie` 等敏感字段或超大请求体（64KB 上限）。
+   - DSM 这类只能发自己模板体的来源走 `POST /api/v1/dsm`：JSON 与纯文本都收，按告警正文哈希去重，出 `service.dsm_alert` 卡片（`{"text":"@@TEXT@@"}` 即 DSM 自定义 Webhook 的默认主体）。
 4. **先持久化再投递与钉钉适配**
    - 所有事件与渲染后的钉钉报文先写入 SQLite WAL（仅保留 `events`、`deliveries`、`delivery_attempts`、`monitors`、`card_states` 运维高频状态），再由后台 worker 按 18 条/分钟滑窗限流投递。
    - 区分可重试错误（网络异常、HTTP 5xx/429、钉钉 `errcode` `130101`/`-1`/`88`）与永久业务错误（如 `310000` 签名/关键词不匹配、`300001` token 无效）。
