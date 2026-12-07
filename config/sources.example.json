@@ -52,9 +52,13 @@
         "app.*",
         "task.*",
         "review.*",
-        "service.*"
+        "service.*",
+        "heartbeat.ok",
+        "heartbeat.failed"
       ],
-      "allowed_monitors": []
+      "allowed_monitors": [
+        "etscaper-health"
+      ]
     }
   ],
   "monitors": [
@@ -68,6 +72,17 @@
       "startup_grace_seconds": 151200,
       "runbook_hint": "检查 Windows 计划任务、开机补跑或 %LOCALAPPDATA%\\restic\\logs",
       "action_url": ""
+    },
+    {
+      "id": "etscaper-health",
+      "name": "ETScaper 服务健康",
+      "source_id": "xlumi-apps",
+      "environment": "prod",
+      "expected_interval_seconds": 300,
+      "grace_seconds": 180,
+      "startup_grace_seconds": 600,
+      "runbook_hint": "SSH lumine-ecs 检查 systemctl status etscaper.service 与 /www/wwwlogs/etscaper-app-error.log",
+      "action_url": "https://ets.xlumi.cn"
     }
   ]
 }

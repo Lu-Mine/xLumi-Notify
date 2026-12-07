@@ -17,7 +17,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(len(cfg.github_repos), 4)
             self.assertIn("windows-backup", cfg.sources)
             self.assertIn("xlumi-apps", cfg.sources)
-            self.assertEqual(len(cfg.monitors), 1)
+            self.assertEqual(len(cfg.monitors), 2)
             self.assertTrue(cfg.github_webhook_secret)
 
     def test_webhook_mode_requires_secrets(self) -> None:
