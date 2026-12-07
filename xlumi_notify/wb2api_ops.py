@@ -789,6 +789,29 @@ class Wb2apiOps:
             lines.append(f"注意：{plan['constraint']}")
         return "\n".join(lines).strip()
 
+    def revert_failure(self) -> dict[str, Any] | None:
+        """到期调度还原失败的信息（供 watch 告警去重），没有失败返回 None。"""
+        overlay = self._load_state().get("overlay") or {}
+        if not isinstance(overlay, dict):
+            return None
+        if not overlay.get("revert_failed_at"):
+            return None
+        return {
+            "at": overlay.get("revert_failed_at"),
+            "error": overlay.get("revert_error"),
+            "revert_at": overlay.get("revert_at"),
+        }
+
+    def _note_revert_failure(self, exc: Exception) -> None:
+        state = self._load_state()
+        overlay = state.get("overlay")
+        if not isinstance(overlay, dict):
+            return
+        overlay["revert_failed_at"] = self._now().isoformat(timespec="seconds")
+        overlay["revert_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+        state["overlay"] = overlay
+        self._save_state(state)
+
     def revert(self, *, confirm: bool = False) -> dict[str, Any]:
         self._require_enabled()
         state = self._load_state()
@@ -888,7 +911,9 @@ class Wb2apiOps:
                     self.revert(confirm=True)
                     done.append("还原到期阈值调度")
                 except Wb2apiError as exc:
+                    # 还不上就记下来（watch 会出一次告警），下一个 tick 继续重试。
                     logger.warning("wb2api scheduled revert failed: %s", exc)
+                    self._note_revert_failure(exc)
 
         if self._job is not None:
             self._persist_job(self._job)

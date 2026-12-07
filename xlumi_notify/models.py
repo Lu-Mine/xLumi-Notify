@@ -141,6 +141,9 @@ class Wb2apiConfig:
     automation_gate_wait_seconds: float = 240.0
     automation_step_gap_seconds: float = 5.0
     ops_tick_seconds: float = 60.0
+    # 主动告警：低余额/快过期/自动化部分失败/还原失败的轮询间隔与到期告警门槛。
+    watch_seconds: float = 1800.0
+    expiry_alert_credits: int = 100
 
     @property
     def enabled(self) -> bool:

@@ -36,6 +36,7 @@ from .models import AppConfig, IngestResult, NormalizedEvent
 from .monitor import evaluate_monitors, process_monitor_event
 from .ops_probes import OpsProbeService
 from .wb2api_ops import Wb2apiOps
+from .wb2api_watch import poll_wb2api_alerts
 from .run_view import (
     GitHubRunClient,
     find_repo_rule,
@@ -155,6 +156,7 @@ class NotifyEngine:
         next_monitor_check = 0.0
         next_magpie_check = self.clock.monotonic() + self.config.magpie.poll_seconds
         next_wb2api_ops = self.clock.monotonic() + self.config.wb2api.ops_tick_seconds
+        next_wb2api_watch = self.clock.monotonic() + self.config.wb2api.watch_seconds
         while not self._stop_event.is_set():
             try:
                 mono = self.clock.monotonic()
@@ -167,6 +169,9 @@ class NotifyEngine:
                 if self.config.wb2api.enabled and mono >= next_wb2api_ops:
                     self.run_wb2api_ops_tick()
                     next_wb2api_ops = mono + self.config.wb2api.ops_tick_seconds
+                if self.config.wb2api.enabled and mono >= next_wb2api_watch:
+                    self.run_wb2api_watch()
+                    next_wb2api_watch = mono + self.config.wb2api.watch_seconds
                 self.drain_due_deliveries(max_batch=20)
             except Exception:
                 logger.exception("Unhandled error in background worker tick")
@@ -366,6 +371,26 @@ class NotifyEngine:
         except Exception:  # noqa: BLE001
             logger.exception("wb2api ops tick failed")
             return []
+
+    def run_wb2api_watch(self) -> list[IngestResult]:
+        """主动告警：低余额 / 快过期 / 自动化部分失败 / 还原失败，同一结论只报一次。"""
+        try:
+            events = poll_wb2api_alerts(
+                self.store,
+                self.config.wb2api,
+                self.wb2api_ops._client,  # noqa: SLF001 - 复用 ops 的面板客户端（同一个读缓存）
+                self.clock,
+                ops=self.wb2api_ops,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("wb2api watch failed")
+            return []
+        results: list[IngestResult] = []
+        for event in events:
+            results.append(self.ingest_normalized_event(event))
+        if any(result.status == "enqueued" for result in results):
+            self.wake_worker()
+        return results
 
     def process_one_delivery(self) -> str | None:
         """Attempt to send the next due delivery. Returns resulting status or None if queue empty."""

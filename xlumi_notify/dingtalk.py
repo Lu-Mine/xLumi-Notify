@@ -260,6 +260,8 @@ EVENT_FAMILY_LABELS: dict[str, str] = {
     "task": "任务",
     "review": "审核",
     "app": "应用",
+    "magpie": "网关",
+    "wb2api": "网关",
 }
 
 
@@ -747,6 +749,46 @@ def _style_magpie(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     )
 
 
+def _style_wb2api(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """wb2api 主动告警：积分/到期/自动化/还原失败四类共用一套版式。"""
+    kind = event.event_type.rsplit(".", 1)[-1]
+    style = {
+        "credits_low": ("orange", "status-warn", "积分偏低", "cat-info", "低余额"),
+        "credits_ok": ("green", "status-recover", "积分恢复", "cat-info", "低余额"),
+        "expiry_soon": ("orange", "status-warn", "积分将过期", "cat-clock", "到期"),
+        "automation_ok": ("green", "status-recover", "自动化恢复", "cat-info", "轮次"),
+        "automation_partial": ("orange", "status-warn", "自动化未完成", "cat-info", "轮次"),
+        "revert_failed": ("red", "status-error", "调度还原失败", "cat-clock", "还原"),
+    }.get(kind, ("blue", "status-info", "网关状态", "cat-info", "信息"))
+    color, icon, label, item_icon, item_label = style
+    if kind == "credits_low":
+        detail_value = f"低于 {_meta_int(event.meta, 'threshold')} 分 · 总 {_meta_int(event.meta, 'total_credits')}"
+    elif kind == "expiry_soon":
+        detail_value = f"{_meta_int(event.meta, 'total')} 分 · 最近 {_meta_str(event.meta, 'nearest')}"
+    elif kind == "revert_failed":
+        detail_value = _meta_str(event.meta, "error")[:80]
+    elif kind == "automation_partial":
+        detail_value = f"{_meta_str(event.meta, 'job')} · {_meta_str(event.meta, 'bad_steps')}"
+    else:
+        detail_value = f"{_meta_str(event.meta, 'job') or '-'}"
+    return CardLayout(
+        header_color=color,
+        type_icon_key=icon,
+        label=label,
+        header_title=_with_suffix(label, "wb2api"),
+        headline=_escape_md_inline(event.summary),
+        source_label="wb2api",
+        grid_items=(
+            ("cat-info", "账号", _meta_str(event.meta, "accounts")[:60] or "-"),
+            ("cat-clock", "窗口", _meta_str(event.meta, "window_days") or "-"),
+            ("cat-env", "环境", event.environment),
+            ("cat-source", "来源", event.source_id),
+        ),
+        detail_item=(item_icon, item_label, detail_value or "-"),
+        buttons=_standard_buttons(event),
+    )
+
+
 def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     """Fallback for unregistered event types: readable severity layout, never the raw type string."""
     header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
@@ -796,6 +838,13 @@ TYPE_STYLES: dict[str, TypeStyle] = {
     "magpie": TypeStyle("网关", _style_magpie),
     "magpie.degraded": TypeStyle("网关", _style_magpie),
     "magpie.recovered": TypeStyle("网关", _style_magpie),
+    "wb2api": TypeStyle("网关", _style_wb2api),
+    "wb2api.credits_low": TypeStyle("网关", _style_wb2api),
+    "wb2api.credits_ok": TypeStyle("网关", _style_wb2api),
+    "wb2api.expiry_soon": TypeStyle("网关", _style_wb2api),
+    "wb2api.automation_partial": TypeStyle("网关", _style_wb2api),
+    "wb2api.automation_ok": TypeStyle("网关", _style_wb2api),
+    "wb2api.revert_failed": TypeStyle("网关", _style_wb2api),
 }
 
 

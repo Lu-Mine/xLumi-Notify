@@ -539,6 +539,16 @@ def load_config(
     )
     if wb2api_ops_tick <= 0:
         raise ConfigError(f"Invalid wb2api ops_tick_seconds: {wb2api_ops_tick}")
+    wb2api_watch = float(
+        raw_wb2api.get("watch_seconds") or _env_float("WB2API_WATCH_SECONDS", 1800.0)
+    )
+    if wb2api_watch <= 0:
+        raise ConfigError(f"Invalid wb2api watch_seconds: {wb2api_watch}")
+    wb2api_expiry_alert = int(
+        raw_wb2api.get("expiry_alert_credits") or _env_int("WB2API_EXPIRY_ALERT_CREDITS", 100)
+    )
+    if wb2api_expiry_alert < 0:
+        raise ConfigError(f"Invalid wb2api expiry_alert_credits: {wb2api_expiry_alert}")
     wb2api = Wb2apiConfig(
         base_url=wb2api_url,
         api_key=str(raw_wb2api.get("api_key") or _env_str("WB2API_API_KEY")).strip(),
@@ -550,6 +560,8 @@ def load_config(
         automation_gate_wait_seconds=wb2api_gate_wait,
         automation_step_gap_seconds=wb2api_step_gap,
         ops_tick_seconds=wb2api_ops_tick,
+        watch_seconds=wb2api_watch,
+        expiry_alert_credits=wb2api_expiry_alert,
     )
 
     return AppConfig(
