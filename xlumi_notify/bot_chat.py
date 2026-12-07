@@ -1285,17 +1285,20 @@ def needs_wide_card_layout(text: str) -> bool:
     if not text:
         return False
     stripped = text.strip()
-    if len(stripped) >= 120:
+    if len(stripped) >= 48:
         return True
     if "```" in stripped or "~~~" in stripped:
         return True
     lines = stripped.splitlines()
-    if len(lines) >= 5:
+    if len(lines) >= 3:
         return True
     for line in lines:
-        if "|" in line and _TABLE_DIVIDER_RE.match(line):
+        s = line.strip()
+        if s.startswith(">") or s.startswith("- ") or s.startswith("1. "):
             return True
-        if len(line) >= 50:
+        if "|" in line and (_TABLE_DIVIDER_RE.match(line) or s.startswith("|")):
+            return True
+        if len(line) >= 36:
             return True
     return False
 
@@ -1505,6 +1508,8 @@ class ChatCardSession:
         self.flow_status = AI_CARD_STATUS_PROCESSING
         self.has_streamed = False
         self._wide_layout = False
+        self._prefer_wide = False
+        self._first_delta_ts: float | None = None
         self._last_status_text = "正在思考…"
         self._last_flush_ts = 0.0
         self._last_sent_text = ""
@@ -1521,6 +1526,8 @@ class ChatCardSession:
     def start(self, status_text: str = "正在思考…") -> None:
         self._last_status_text = status_text
         self._wide_layout = False
+        self._prefer_wide = False
+        self._first_delta_ts = None
         self._cloud.create_and_deliver_chat_card(
             user_id=self._user_id,
             out_track_id=self.out_track_id,
@@ -1532,6 +1539,10 @@ class ChatCardSession:
         self.started = True
         self.flow_status = AI_CARD_STATUS_PROCESSING
 
+    def mark_tool_used(self) -> None:
+        """Mark that this turn invoked tools so streaming mounts directly at wide width."""
+        self._prefer_wide = True
+
     def set_status(self, status_text: str) -> None:
         if not self.started or self.flow_status != AI_CARD_STATUS_PROCESSING:
             return
@@ -1539,13 +1550,17 @@ class ChatCardSession:
         if not cleaned or cleaned == self._last_status_text:
             return
         self._last_status_text = cleaned
+        params: dict[str, str] = {
+            "flowStatus": AI_CARD_STATUS_PROCESSING,
+            "status_text": cleaned[:80],
+        }
+        if self._prefer_wide and not self._wide_layout:
+            self._wide_layout = True
+            params.update(self._layout_params(True))
         try:
             self._cloud.update_chat_card(
                 out_track_id=self.out_track_id,
-                card_params={
-                    "flowStatus": AI_CARD_STATUS_PROCESSING,
-                    "status_text": cleaned[:80],
-                },
+                card_params=params,
             )
         except Exception as exc:
             logger.warning("Failed to update chat card status (%s): %s", self.out_track_id, exc)
@@ -1605,14 +1620,22 @@ class ChatCardSession:
         if not fixed.strip():
             return
         now = self._monotonic()
-        should_widen = (not self._wide_layout) and needs_wide_card_layout(fixed)
 
         if not self.has_streamed:
+            if self._first_delta_ts is None:
+                self._first_delta_ts = now
+            want_wide = self._wide_layout or self._prefer_wide or needs_wide_card_layout(fixed)
+            # Briefly wait up to 350ms on short non-tool prefixes so Status 2 mounts at the right width on frame 1.
+            if not want_wide and len(fixed.strip()) < 36 and "\n" not in fixed and (now - self._first_delta_ts) < 0.35:
+                return
+
             self.flow_status = AI_CARD_STATUS_INPUTING
-            update_params: dict[str, str] = {"flowStatus": AI_CARD_STATUS_INPUTING}
-            if should_widen:
+            if want_wide:
                 self._wide_layout = True
-                update_params.update(self._layout_params(True))
+            update_params: dict[str, str] = {
+                "flowStatus": AI_CARD_STATUS_INPUTING,
+                **self._layout_params(self._wide_layout),
+            }
             try:
                 self._cloud.update_chat_card(
                     out_track_id=self.out_track_id,
@@ -1633,19 +1656,6 @@ class ChatCardSession:
             except Exception as exc:
                 logger.warning("Failed initial chat card streaming push (%s): %s", self.out_track_id, exc)
             return
-
-        if should_widen:
-            self._wide_layout = True
-            try:
-                self._cloud.update_chat_card(
-                    out_track_id=self.out_track_id,
-                    card_params={
-                        "flowStatus": AI_CARD_STATUS_INPUTING,
-                        **self._layout_params(True),
-                    },
-                )
-            except Exception as exc:
-                logger.warning("Failed to widen chat card dynamically (%s): %s", self.out_track_id, exc)
 
         if fixed == self._last_sent_text:
             return
@@ -1966,6 +1976,7 @@ class BotChatHandler:
                 fn_name = str(fn.get("name") or "")
                 fn_args = str(fn.get("arguments") or "{}")
                 if card is not None:
+                    card.mark_tool_used()
                     card.set_status(TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…"))
                 result = self._execute_tool(user_id, fn_name, fn_args)
                 if card is not None:
