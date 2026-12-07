@@ -125,6 +125,18 @@ class TestGitHubWebhook(unittest.TestCase):
             self.assertEqual(resp["status"], "enqueued")
         self.assertEqual(len(self.engine.store.list_deliveries()), 5)
 
+    def test_tag_triggered_run_delivered_with_tag_label(self) -> None:
+        # Tag pushes produce workflow_run payloads with head_branch=null.
+        raw = _workflow_payload(repo="Lu-Mine/xLumi", branch=None, run_id=3001)
+        code, resp = self._post(raw, delivery="tag-1")
+        self.assertEqual((code, resp["status"]), (202, "enqueued"))
+
+        deliveries = self.engine.store.list_deliveries()
+        self.assertEqual(len(deliveries), 1)
+        payload = json.loads(deliveries[0]["payload_json"])
+        self.assertIn("(tag)", payload["markdown"]["title"])
+        self.assertNotIn("(None)", payload["markdown"]["title"])
+
     def test_redelivery_deduped_but_new_attempt_delivered(self) -> None:
         raw_attempt_1 = _workflow_payload(repo="Lu-Mine/Synconym", branch="master", run_id=5001, run_attempt=1, conclusion="failure")
         c1, r1 = self._post(raw_attempt_1, delivery="gh-1")

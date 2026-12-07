@@ -100,9 +100,16 @@ def parse_github_webhook(
     if rule is None:
         return ("ignored:repo_not_configured", None)
 
+    # Tag-triggered runs carry head_branch=null: the run is still a deploy from this
+    # repo's configured workflow, so label it "tag" instead of dropping it.
     branch = str(run_obj.get("head_branch") or "").strip()
-    if branch != rule.branch:
-        return ("ignored:branch_mismatch", None)
+    is_tag_run = not branch
+    if is_tag_run:
+        branch_label = "tag"
+    else:
+        if branch != rule.branch:
+            return ("ignored:branch_mismatch", None)
+        branch_label = branch
 
     workflow_path = _normalize_workflow_path(str(run_obj.get("path") or ""))
     if workflow_path != _normalize_workflow_path(rule.workflow_path):
@@ -168,7 +175,7 @@ def parse_github_webhook(
         primary_url = run_url
         secondary_url = site_url
 
-    summary_parts = [summary_prefix, f"{rule.display_name} ({branch})"]
+    summary_parts = [summary_prefix, f"{rule.display_name} ({branch_label})"]
     if short_sha:
         summary_parts.append(short_sha)
     if commit_msg:
@@ -180,7 +187,7 @@ def parse_github_webhook(
         event_type=event_type,
         environment=rule.environment,
         severity=severity,
-        title=f"{rule.display_name} ({branch})",
+        title=f"{rule.display_name} ({branch_label})",
         summary=" · ".join(summary_parts),
         occurred_at=format_iso_datetime(occurred_dt),
         url=primary_url,
@@ -189,7 +196,7 @@ def parse_github_webhook(
         meta={
             "repo": rule.repo,
             "display_name": rule.display_name,
-            "branch": branch,
+            "branch": branch_label,
             "workflow_path": workflow_path,
             "run_id": run_id,
             "run_attempt": run_attempt,

@@ -9,6 +9,7 @@
    - 仅处理 `workflow_run.completed`，按 `config/sources.json` 白名单过滤生产仓库、对应分支（`main` / `master`）及 `.github/workflows/deploy.yml`。
    - 部署成功和失败均生成带可点击链接（站点链接 + 双端分流 Actions 运行记录，移动端支持 `/r/<token>` 原生详情页）的钉钉卡片/Markdown 消息。
    - 幂等键为 `workflow_run:<repo>:<run_id>:attempt:<run_attempt>`：GitHub 重送自动去重，同一 run 的新 attempt（手动重跑）正常触发。
+   - tag 触发的部署 run 在载荷里 `head_branch` 为空，按 `tag` 归档出卡，不因分支比对被丢弃。
 2. **Windows → LumiNAS 备份与服务心跳监控 (`POST /api/v1/events` + 独立看门狗)**
    - Restic 保存快照后上报 `backup.succeeded`，出错上报 `backup.failed`；仓库内提供现成脚本 [scripts/report-backup-event.ps1](scripts/report-backup-event.ps1)（不持有钉钉凭据）。
    - 看门狗独立运行在服务端，状态持久化到 SQLite：
