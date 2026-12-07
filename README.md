@@ -1,20 +1,91 @@
 # xLumi Notify
 
-个人实时工作通知：从生产事件到同一钉钉会话，在 Windows、Android、iPhone 可见。现在仅完成立项；没有运行中的服务或机器人。
+个人实时工作通知服务：把生产事件统一送达同一钉钉会话，在 Windows、Android、iPhone 可见。首版基于 Python 3 标准库 + SQLite（零第三方运行时依赖，内存约 20MB），无 UI、无 Redis。
 
-## 第一版
+## 已实现能力（首版）
 
-1. GitHub App 订阅所选仓库的 workflow_run.completed，筛生产分支和 workflow 路径。部署成功和失败都发，附站点或运行入口。五站清单见 [SOURCES.md](SOURCES.md)。不改五份 CI。
-2. Windows → LumiNAS：Restic 保存快照后上报成功心跳；任务出错上报失败。独立于 Windows 的观察者按约定时限检测缺席，留出关机、登录补跑宽限。避免新监控一上线就因没有历史记录误报。
+1. **GitHub 生产站部署 (`POST /webhooks/github`)**
+   - 校验 `X-Hub-Signature-256`（HMAC-SHA256 常量时间比较）。
+   - 仅处理 `workflow_run.completed`，按 `config/sources.json` 白名单过滤生产仓库、对应分支（`main` / `master`）及 `.github/workflows/deploy.yml`。
+   - 部署成功和失败均生成带可点击链接（站点链接 + Actions 运行记录）的钉钉 Markdown 消息。
+   - 幂等键为 `workflow_run:<repo>:<run_id>:attempt:<run_attempt>`：GitHub 重送自动去重，同一 run 的新 attempt（手动重跑）正常触发。
+2. **Windows → LumiNAS 备份监控 (`POST /api/v1/events` + 独立看门狗)**
+   - Restic 保存快照后上报 `backup.succeeded`，出错上报 `backup.failed`；仓库内提供现成脚本 [scripts/report-backup-event.ps1](scripts/report-backup-event.ps1)（不持有钉钉凭据）。
+   - 看门狗独立运行在服务端，状态持久化到 SQLite：
+     - 新上线处于 `initializing` 启动宽限期（默认 42h），避免无历史记录误报。
+     - 正常心跳与关机后在宽限窗口内（默认 `24h + 18h = 42h`）完成的登录补跑静默更新，不逐条推。
+     - 脚本未启动导致逾期或脚本显式报错时仅在异常入口告警一次；首次恢复发一条恢复消息（注明仅确认最新快照写入，不含恢复演练校验）；服务重启保留状态不重复告警。
+3. **自有项目统一事件接口 (`POST /api/v1/events`)**
+   - 来源使用 `Authorization: Bearer <token>` 或 `X-Source-Token` 认证，按 `allowed_event_types` / `allowed_monitors` 隔离权限，业务项目不接触钉钉凭据。
+   - 严格拒绝携带 `body`、`raw_log`、`otp`、`password`、`cookie` 等敏感字段或超大请求体（64KB 上限）。
+4. **先持久化再投递与钉钉适配**
+   - 所有事件与渲染后的钉钉报文先写入 SQLite WAL，再由后台 worker 按 18 条/分钟滑窗限流投递（低于钉钉自定义机器人 20 条/分钟上限）。
+   - 区分可重试错误（网络异常、HTTP 5xx/429、钉钉 `errcode` `130101`/`-1`/`88`）与永久业务错误（如 `310000` 签名/关键词不匹配、`300001` token 无效）。
+   - 支持普通消息与故障 `@` 区分（`DINGTALK_AT_ON_ERROR=none|all|mobiles|user_ids`），成功与恢复始终为普通消息。
 
-## 工程边界
+## 本地快速启动（无需真实密钥）
 
-业务项目描述事件，不持有钉钉凭据。入口验证来源身份，事件包含类型、稳定 ID、环境、简短摘要和已知处理链接；不收正文、验证码、账号或原始日志。一个投递服务和 SQLite 足够；先持久化再投递，失败可重试。按来源和事件键幂等，故障只在异常与恢复时提醒；不承诺跨第三方 API 的绝对一次送达。GitHub 重送与同一 run 的不同 attempt 分开处理。不要做通用路由后台、跨应用桌面通知采集或每项目一个机器人。
+环境要求：Python 3.10+（无额外依赖）。
 
-## 首版验收
+```powershell
+# 1. 运行零密钥端到端演示（覆盖部署成功/失败/重送/重跑、备份宽限/漏跑/503重试/重启/恢复、统一事件接口）
+python -m xlumi_notify demo
 
-- 用虚构事件和本地假时钟验证成功、失败、重送、逾期、恢复、重启及钉钉暂时不可用；不得让真实部署失败或中断真实备份来测试。
-- 钉钉侧验证机器人类型、限流、返回业务错误和普通消息/@ 的差异。API 成功 ≠ 设备弹窗；三端收件验证由设备实测，未测留空。
-- 更新 SOURCES.md 的接入状态、旧渠道与最后实测日期。三端验证前不关闭邮件；即使验通也不要顺带关 PR、安全或验证码邮件。
+# 2. 运行全部单元测试
+python -m unittest discover -s tests -v
 
-从 [START-HERE.md](START-HERE.md) 进入实现会话。
+# 3. 启动本地常驻开发服务（mock 钉钉出口，输出写入 data/dev-mock-dingtalk.jsonl）
+python -m xlumi_notify serve --dev
+```
+
+`serve --dev` 默认监听 `http://127.0.0.1:8787`，可用如下命令实测接口：
+
+```powershell
+# 健康检查
+Invoke-RestMethod http://127.0.0.1:8787/healthz
+
+# 用自带脚本上报一次本地模拟备份心跳（无需改真实备份任务）
+.\scripts\report-backup-event.ps1 `
+  -Endpoint http://127.0.0.1:8787 `
+  -Token dev-token-windows-backup `
+  -Status succeeded `
+  -Summary "snapshot local001 saved" `
+  -SnapshotId local001
+```
+
+## 钉钉机器人选型说明
+
+- **企业内部应用机器人单聊（`DINGTALK_MODE=app_oto`，个人首选，无需建群）**：通过 `/v1.0/oauth2/accessToken` 缓存凭证，调 `/v1.0/robot/oToMessages/batchSend` 以 `sampleMarkdown` 直接私聊推送给你本人；不占群聊位置，不受自定义机器人下线影响，自动处理 token 401 刷新、`flowControlledStaffIdList` 限流退避与 `invalidStaffIdList` 永久失败标记。
+- **群自定义机器人（`DINGTALK_MODE=webhook`）**：只需 Webhook URL + 加签密钥（`SEC...`），无 OAuth 刷新；限流 20 条/分钟，返回 HTTP 200 时检查 `errcode == 0`；Markdown 消息使用 `@` 需同时在正文包含 `@手机号/@userId` 或设 `isAtAll`。
+
+## 通知纪律
+
+1. 三端（Windows / Android / iPhone）验通前不关闭任何现有邮件通知。
+2. 验通后也不关闭 PR / 安全 / 验证码邮件。
+3. GitHub 通知与邮件全部保留，不镜像整表到钉钉。
+4. 备份「快照成功」不等于「验证可恢复」，恢复卡片须注明不含恢复演练校验。
+5. 不纳入：本机 wb2api 调试、私人聊天、所有用户的业务消息。
+6. 备案号不硬编码进公开仓库，靠构建/部署环境注入。
+
+## 最小上线步骤（涉及外部动作前先确认）
+
+以下每一步都涉及外部平台、真实群或生产配置，执行前需明确确认；**三端（Windows / Android / iPhone）实测收件前不关闭现有邮件**，验通后也不要顺带关 PR、安全或验证码邮件。
+
+1. **准备配置（不进 Git）**
+   - 复制 [config/sources.example.json](config/sources.example.json) 为 `config/sources.json`，补全 `polumix`、`Synconym` 的真实 `site_url`（未填时消息只显示运行记录链接）。
+   - 复制 [.env.example](.env.example) 为生产环境文件，生成独立随机密钥填入 `GITHUB_WEBHOOK_SECRET`、`SOURCE_TOKEN_WINDOWS_BACKUP`、`SOURCE_TOKEN_XLUMI_APPS`、`ADMIN_TOKEN`。
+2. **创建钉钉个人告警群与自定义机器人（需确认）**
+   - 安全设置选**加签**，将 Webhook URL 与 `SEC...` 填入生产 env（切勿进代码或聊天记录），将 `DINGTALK_MODE=webhook`。
+   - 先发一条模拟测试事件，验证群内收到且区分普通消息与 `@`，并在 Windows、Android、iPhone 三端核对弹窗与免打扰设置。
+3. **部署服务到独立于 Windows 的宿主机（ECS / Docker，需确认）**
+   - 可用 [deploy/Dockerfile](deploy/Dockerfile) 或 [deploy/xlumi-notify.service](deploy/xlumi-notify.service) 启动，持久化 `/data` 或 `/var/lib/xlumi-notify` 下的 SQLite 文件。
+   - Nginx 仅反代 `POST /webhooks/github` 与 `POST /api/v1/events`（可按需加 HTTPS、IP/TLS 限制），不暴露未认证的状态接口。
+   - 先执行 `python -m xlumi_notify check-config` 验证配置完整。
+4. **创建并安装单一 GitHub App（需确认）**
+   - Webhook URL 指向 `https://<your-notify-host>/webhooks/github`，填入相同 `GITHUB_WEBHOOK_SECRET`。
+   - 权限仅需 `Actions: Read-only`（接收 `workflow_run` 事件），安装到 `Lu-Mine` 下的 5 个目标仓库即可，不修改五份 `.github/workflows/deploy.yml`。
+5. **接入 Windows → LumiNAS 备份上报（需确认）**
+   - 在 Windows 用户环境变量或私密配置中设置 `XLUMI_NOTIFY_URL` 与 `XLUMI_NOTIFY_BACKUP_TOKEN`。
+   - 在 `.restic/backup-projects.ps1` 保存快照后与 catch 分支末尾调用 `report-backup-event.ps1 -BestEffort`（上报失败不影响备份本身）。
+6. **回填 [PLAN.md](PLAN.md)**
+   - 将两条链路由 `本地验通` 更新为 `线上已接` / `设备已验`，补记最后实测日期与三端结果。
