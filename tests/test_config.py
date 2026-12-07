@@ -20,7 +20,13 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(len(cfg.github_repos), 4)
             self.assertIn("windows-backup", cfg.sources)
             self.assertIn("xlumi-apps", cfg.sources)
-            self.assertEqual(len(cfg.monitors), 2)
+            self.assertEqual(
+                sorted(m.id for m in cfg.monitors),
+                ["ecs-pg-backup", "ecs-sqlite-backup", "etscaper-health", "windows-luminas-backup", "xlumi-site-probe"],
+            )
+            probe = next(m for m in cfg.monitors if m.kind == "probe")
+            self.assertEqual(probe.probe_url, "https://xlumi.cn/healthz")
+            self.assertEqual(probe.failure_threshold, 3)
             self.assertTrue(cfg.github_webhook_secret)
 
     def test_webhook_mode_requires_secrets(self) -> None:
@@ -136,6 +142,98 @@ class TestConfig(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(ConfigError):
                     load_config(config_path=str(bad_unit), env_file=None, dev_mode=True)
+
+
+    def _write_monitors_config(self, td: str, monitors: list[dict]) -> str:
+        path = Path(td) / "sources_monitors.json"
+        path.write_text(json.dumps({"monitors": monitors}, ensure_ascii=False), encoding="utf-8")
+        return str(path)
+
+    def test_monitor_kind_and_probe_settings_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            config_path = self._write_monitors_config(
+                td,
+                [
+                    {
+                        "id": "xlumi-main-probe",
+                        "name": "xLumi 主站探活",
+                        "source_id": "monitor-probe",
+                        "kind": "probe",
+                        "project_id": "xlumi",
+                        "probe_url": "https://xlumi.cn/healthz",
+                        "probe_interval_seconds": 120,
+                        "probe_timeout_seconds": 3.5,
+                        "failure_threshold": 2,
+                        "cert_expiry_days": 7,
+                        "alert_on_success": True,
+                    },
+                    {
+                        "id": "windows-luminas-backup",
+                        "name": "Windows -> LumiNAS 备份",
+                        "source_id": "windows-backup",
+                    },
+                ],
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = load_config(config_path=config_path, env_file=None, dev_mode=True)
+
+        by_id = {mon.id: mon for mon in cfg.monitors}
+        probe = by_id["xlumi-main-probe"]
+        self.assertEqual(probe.kind, "probe")
+        self.assertEqual(probe.project_id, "xlumi")
+        self.assertEqual(probe.probe_url, "https://xlumi.cn/healthz")
+        self.assertEqual(probe.probe_interval_seconds, 120)
+        self.assertEqual(probe.probe_timeout_seconds, 3.5)
+        self.assertEqual(probe.failure_threshold, 2)
+        self.assertEqual(probe.cert_expiry_days, 7)
+        self.assertTrue(probe.alert_on_success)
+
+        # Defaults must keep the existing dead-man's-switch behavior (success stays silent).
+        heartbeat = by_id["windows-luminas-backup"]
+        self.assertEqual(heartbeat.kind, "heartbeat")
+        self.assertIsNone(heartbeat.probe_url)
+        self.assertEqual(heartbeat.probe_interval_seconds, 300)
+        self.assertEqual(heartbeat.probe_timeout_seconds, 8.0)
+        self.assertEqual(heartbeat.failure_threshold, 3)
+        self.assertEqual(heartbeat.cert_expiry_days, 14)
+        self.assertEqual(heartbeat.project_id, "")
+        self.assertFalse(heartbeat.alert_on_success)
+
+    def test_probe_monitor_requires_probe_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            config_path = self._write_monitors_config(
+                td,
+                [{"id": "probe-only", "name": "Probe", "source_id": "monitor-probe", "kind": "probe"}],
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ConfigError):
+                    load_config(config_path=config_path, env_file=None, dev_mode=True)
+
+    def test_unknown_monitor_kind_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            config_path = self._write_monitors_config(
+                td,
+                [{"id": "weird", "name": "Weird", "source_id": "monitor-probe", "kind": "ping"}],
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ConfigError):
+                    load_config(config_path=config_path, env_file=None, dev_mode=True)
+
+    def test_alert_on_success_defaults_from_env_and_per_monitor_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            config_path = self._write_monitors_config(
+                td,
+                [
+                    {"id": "inherit", "name": "Inherit", "source_id": "monitor-probe"},
+                    {"id": "explicit-off", "name": "Off", "source_id": "monitor-probe", "alert_on_success": False},
+                ],
+            )
+            with mock.patch.dict(os.environ, {"XLUMI_NOTIFY_ALERT_ON_SUCCESS": "1"}, clear=True):
+                cfg = load_config(config_path=config_path, env_file=None, dev_mode=True)
+
+        by_id = {mon.id: mon for mon in cfg.monitors}
+        self.assertTrue(by_id["inherit"].alert_on_success)
+        self.assertFalse(by_id["explicit-off"].alert_on_success)
 
 
 if __name__ == "__main__":

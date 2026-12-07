@@ -53,11 +53,15 @@
         "task.*",
         "review.*",
         "service.*",
+        "backup.succeeded",
+        "backup.failed",
         "heartbeat.ok",
         "heartbeat.failed"
       ],
       "allowed_monitors": [
-        "etscaper-health"
+        "etscaper-health",
+        "ecs-pg-backup",
+        "ecs-sqlite-backup"
       ]
     }
   ],
@@ -83,6 +87,46 @@
       "startup_grace_seconds": 600,
       "runbook_hint": "SSH lumine-ecs 检查 systemctl status etscaper.service 与 /www/wwwlogs/etscaper-app-error.log",
       "action_url": "https://ets.xlumi.cn"
+    },
+    {
+      "id": "ecs-pg-backup",
+      "name": "ECS PostgreSQL 备份",
+      "source_id": "xlumi-apps",
+      "environment": "prod",
+      "expected_interval_seconds": 21600,
+      "grace_seconds": 5400,
+      "startup_grace_seconds": 7200,
+      "runbook_hint": "SSH lumine-ecs 看 /var/backups/pg 最新 dump 大小与 journalctl -u cron，检查 /usr/local/bin/xlumi-pg-backup.sh",
+      "action_url": ""
+    },
+    {
+      "id": "ecs-sqlite-backup",
+      "name": "ECS SQLite 热备",
+      "source_id": "xlumi-apps",
+      "environment": "prod",
+      "expected_interval_seconds": 86400,
+      "grace_seconds": 21600,
+      "startup_grace_seconds": 21600,
+      "runbook_hint": "SSH lumine-ecs 看 /var/backups/lumine-sqlite 产物与 /usr/local/bin/lumine-sqlite-backup 的退出码",
+      "action_url": ""
+    },
+    {
+      "id": "xlumi-site-probe",
+      "name": "xLumi 主站探活",
+      "source_id": "xlumi-apps",
+      "kind": "probe",
+      "project_id": "xlumi",
+      "probe_url": "https://xlumi.cn/healthz",
+      "probe_interval_seconds": 120,
+      "probe_timeout_seconds": 5,
+      "failure_threshold": 3,
+      "cert_expiry_days": 14,
+      "alert_on_success": false,
+      "environment": "prod",
+      "expected_interval_seconds": 86400,
+      "grace_seconds": 21600,
+      "runbook_hint": "SSH lumine-ecs 检查 xlumi.service 与 nginx 上游",
+      "action_url": "https://xlumi.cn"
     }
   ],
   "projects": [
@@ -260,6 +304,7 @@
       ],
       "health_urls": ["http://127.0.0.1:8318/healthz"],
       "log_paths": ["/www/wwwlogs/api.xlumi.cn.error.log", "/www/wwwlogs/magpie-catalog-error.log"],
+      "monitor_ids": ["ecs-pg-backup", "ecs-sqlite-backup"],
       "wiki_folder": "基础设施与网关"
     }
   ]

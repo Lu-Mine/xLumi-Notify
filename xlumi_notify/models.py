@@ -54,6 +54,10 @@ class SourceConfig:
     allowed_monitors: tuple[str, ...] = ()
 
 
+MONITOR_KINDS = ("heartbeat", "probe")
+DEFAULT_MONITOR_KIND = "heartbeat"
+
+
 @dataclass(frozen=True)
 class MonitorConfig:
     id: str
@@ -65,6 +69,17 @@ class MonitorConfig:
     startup_grace_seconds: int = 151200
     runbook_hint: str = ""
     action_url: str | None = None
+    # "heartbeat": dead-man's switch fed by source-reported backup.*/heartbeat.* events.
+    # "probe": the service itself GETs probe_url on a timer and alerts on threshold failures.
+    kind: str = DEFAULT_MONITOR_KIND
+    project_id: str = ""
+    probe_url: str | None = None
+    probe_interval_seconds: int = 300
+    probe_timeout_seconds: float = 8.0
+    failure_threshold: int = 3
+    cert_expiry_days: int = 14
+    # Only when true do routine successes produce a "正常" card; default keeps them silent.
+    alert_on_success: bool = False
 
 
 @dataclass(frozen=True)

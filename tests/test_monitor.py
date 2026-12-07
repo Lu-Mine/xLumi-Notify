@@ -214,5 +214,81 @@ class TestBackupMonitor(unittest.TestCase):
             engine.close()
 
 
+class TestHeartbeatSuccessAlert(unittest.TestCase):
+    """alert_on_success only adds cards; the default must stay silent (dead-man's switch behavior)."""
+
+    def _make_config(self, *, alert_on_success: bool) -> AppConfig:
+        return AppConfig(
+            db_path=":memory:",
+            sources={
+                "windows-backup": SourceConfig(
+                    source_id="windows-backup",
+                    token="backup-token",
+                    allowed_event_types=("backup.succeeded", "backup.failed"),
+                    allowed_monitors=("windows-luminas-backup",),
+                )
+            },
+            monitors=(
+                MonitorConfig(
+                    id="windows-luminas-backup",
+                    name="Windows -> LumiNAS 备份",
+                    source_id="windows-backup",
+                    expected_interval_seconds=86400,
+                    grace_seconds=64800,
+                    startup_grace_seconds=151200,
+                    alert_on_success=alert_on_success,
+                ),
+            ),
+            dingtalk=DingTalkConfig(mode="mock", mock_log_path="data/test-monitor-ignored.jsonl"),
+        )
+
+    def _post_success(self, engine: NotifyEngine, event_id: str):
+        return engine.handle_unified_event(
+            headers={"authorization": "Bearer backup-token"},
+            payload={
+                "event_id": event_id,
+                "event_type": "backup.succeeded",
+                "environment": "prod",
+                "monitor_id": "windows-luminas-backup",
+                "summary": f"snapshot {event_id} saved",
+                "occurred_at": format_iso_datetime(engine.clock.now()),
+            },
+        )
+
+    def test_success_stays_silent_by_default(self) -> None:
+        clock = FakeClock("2026-12-06T03:00:00+08:00")
+        engine = NotifyEngine(self._make_config(alert_on_success=False), clock=clock)
+        try:
+            code, resp = self._post_success(engine, "b-1")
+            self.assertEqual((code, resp["status"], resp["reason"]), (200, "suppressed", "monitor_initialized_silent"))
+            clock.advance(hours=24)
+            code2, resp2 = self._post_success(engine, "b-2")
+            self.assertEqual((code2, resp2["status"], resp2["reason"]), (200, "suppressed", "heartbeat_ok_silent"))
+            self.assertEqual(engine.store.list_deliveries(), [])
+        finally:
+            engine.close()
+
+    def test_success_emits_green_card_when_enabled(self) -> None:
+        clock = FakeClock("2026-12-06T03:00:00+08:00")
+        engine = NotifyEngine(self._make_config(alert_on_success=True), clock=clock)
+        try:
+            # First report only initializes the monitor; it never alerts.
+            code, resp = self._post_success(engine, "b-1")
+            self.assertEqual((code, resp["status"], resp["reason"]), (200, "suppressed", "monitor_initialized_silent"))
+
+            clock.advance(hours=24)
+            code2, resp2 = self._post_success(engine, "b-2")
+            self.assertEqual((code2, resp2["status"], resp2["reason"]), (202, "enqueued", "heartbeat_ok_alert"))
+            self.assertEqual(resp2["monitor_state"], "healthy")
+
+            deliveries = engine.store.list_deliveries()
+            self.assertEqual(len(deliveries), 1)
+            payload = json.loads(deliveries[0]["payload_json"])
+            self.assertIn("备份成功", payload["markdown"]["text"])
+            self.assertEqual(payload["card"]["cardParamMap"]["header_color"], "green")
+        finally:
+            engine.close()
+
+
 if __name__ == "__main__":
     unittest.main()

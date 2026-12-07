@@ -97,6 +97,44 @@ class LocalMockDingTalkServer:
         self._httpd.server_close()
 
 
+class LocalProbeTargetServer:
+    """In-process HTTP target with a switchable /healthz status code, for the probe monitor demo."""
+
+    def __init__(self) -> None:
+        self.status_code = 200
+        self.hits = 0
+        self._lock = threading.Lock()
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                with parent._lock:
+                    parent.hits += 1
+                    code = parent.status_code
+                body = json.dumps({"status": "ok" if code == 200 else "error"}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def health_url(self) -> str:
+        host, port = self._httpd.server_address
+        return f"http://{host}:{port}/healthz"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
 def _http_post_json(
     url: str,
     payload: dict[str, Any],
@@ -201,6 +239,33 @@ def _build_demo_config(db_path: str, webhook_url: str, dingtalk_secret: str) -> 
     )
 
 
+def _build_probe_demo_config(db_path: str, dingtalk: DingTalkConfig, probe_url: str) -> AppConfig:
+    """Isolated config for the active-probe segment: one probe monitor, no heartbeat monitors."""
+    return AppConfig(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        display_tz_offset_hours=8,
+        monitors=(
+            MonitorConfig(
+                id="xlumi-main-probe",
+                name="xLumi 主站探活",
+                source_id="monitor-probe",
+                environment="prod",
+                project_id="xlumi",
+                kind="probe",
+                probe_url=probe_url,
+                probe_interval_seconds=120,
+                failure_threshold=3,
+                cert_expiry_days=14,
+                alert_on_success=True,
+                runbook_hint="检查 nginx 与 xLumi 容器状态",
+            ),
+        ),
+        dingtalk=dingtalk,
+    )
+
+
 def _start_notify_http(engine: NotifyEngine) -> tuple[NotifyHTTPServer, str, threading.Thread]:
     httpd = NotifyHTTPServer(("127.0.0.1", 0), engine)
     host, port = httpd.server_address
@@ -267,6 +332,7 @@ def run_demo() -> int:
 
     dingtalk_secret = "SEC-demo-local-only-secret"
     mock_dt = LocalMockDingTalkServer(secret=dingtalk_secret)
+    probe_target = LocalProbeTargetServer()
 
     with tempfile.TemporaryDirectory(prefix="xlumi-notify-demo-") as tmpdir:
         db_path = str(Path(tmpdir) / "demo.sqlite3")
@@ -282,7 +348,7 @@ def run_demo() -> int:
             # 1. Startup grace check (no false alarm on brand new monitor)
             overdue_on_boot = engine.run_monitor_check()
             assert overdue_on_boot == [], f"Unexpected boot overdue: {overdue_on_boot}"
-            print("[1/8] 新上线备份监控处于 initializing 宽限期 -> 无误报")
+            print("[1/10] 新上线备份监控处于 initializing 宽限期 -> 无误报")
 
             # 2. GitHub deploy succeeded (Lu-Mine/xLumi on main) + duplicate redelivery
             st, body = _send_github_run(
@@ -317,7 +383,7 @@ def run_demo() -> int:
             assert st_dup == 200 and body_dup["status"] == "duplicate", (st_dup, body_dup)
             engine.drain_due_deliveries()
             assert len(mock_dt.messages) == 1
-            print("[2/8] GitHub 部署成功 (xLumi) 已送达；同 run 同 attempt 重送已去重")
+            print("[2/10] GitHub 部署成功 (xLumi) 已送达；同 run 同 attempt 重送已去重")
 
             # 3. GitHub deploy failed (attempt 1) then re-run succeeded (attempt 2)
             st_f, body_f = _send_github_run(
@@ -354,7 +420,7 @@ def run_demo() -> int:
             assert len(mock_dt.messages) == 3
             assert mock_dt.messages[1]["at"]["isAtAll"] is True   # failure triggers @
             assert mock_dt.messages[2]["at"]["isAtAll"] is False  # success is normal message
-            print("[3/8] GitHub 部署失败 (polumix attempt #1, 含@) 与重跑成功 (attempt #2, 普通消息) 分开送达")
+            print("[3/10] GitHub 部署失败 (polumix attempt #1, 含@) 与重跑成功 (attempt #2, 普通消息) 分开送达")
 
             # 4. Windows -> LumiNAS initial heartbeat (03:00) + next day logon catch-up (19:35, within 42h)
             clock.set("2026-12-06T03:02:00+08:00")
@@ -390,7 +456,7 @@ def run_demo() -> int:
             assert st_hb2 == 200 and b_hb2["status"] == "suppressed" and b_hb2["monitor_state"] == "healthy"
             engine.drain_due_deliveries()
             assert len(mock_dt.messages) == 3
-            print("[4/8] Windows -> LumiNAS 正常心跳与关机后登录补跑（40.5h < 42h 宽限）均静默不误报")
+            print("[4/10] Windows -> LumiNAS 正常心跳与关机后登录补跑（40.5h < 42h 宽限）均静默不误报")
 
             # 5. Backup script never starts -> overdue detected + DingTalk HTTP 503 outage + server restart
             clock.advance(hours=43)  # 2026-12-09 14:35 +08:00 (past 42h threshold)
@@ -416,7 +482,7 @@ def run_demo() -> int:
             retry_res = engine.drain_due_deliveries()
             assert retry_res == ["sent"], f"Expected sent after retry, got {retry_res}"
             assert len(mock_dt.messages) == 4
-            print("[5/8] 备份脚本未启动触发逾期；钉钉 503 故障 + 服务重启后不重复建单，重试补发成功")
+            print("[5/10] 备份脚本未启动触发逾期；钉钉 503 故障 + 服务重启后不重复建单，重试补发成功")
 
             # 6. Backup recovers after PC boots + duplicate recovery event deduped
             clock.advance(hours=3, minutes=30)
@@ -442,7 +508,7 @@ def run_demo() -> int:
             assert st_rec_dup == 200 and b_rec_dup["status"] == "duplicate"
             engine.drain_due_deliveries()
             assert len(mock_dt.messages) == 5
-            print("[6/8] 备份恢复发单条恢复通知，重复投递已去重")
+            print("[6/10] 备份恢复发单条恢复通知，重复投递已去重")
 
             # 7. Backup explicit failure + repeated failure suppression
             clock.advance(hours=12)
@@ -474,7 +540,7 @@ def run_demo() -> int:
             assert st_bf2 == 200 and b_bf2["status"] == "suppressed"
             engine.drain_due_deliveries()
             assert len(mock_dt.messages) == 6
-            print("[7/8] 备份脚本显式报错已告警，持续失败期间不刷屏")
+            print("[7/10] 备份脚本显式报错已告警，持续失败期间不刷屏")
 
             # 8. Future own project unified event API + payload hygiene rejection
             st_app, b_app = _http_post_json(
@@ -504,7 +570,76 @@ def run_demo() -> int:
             assert st_bad == 400 and b_bad["error"] == "validation_error"
             engine.drain_due_deliveries()
             assert len(mock_dt.messages) == 7
-            print("[8/8] 自有项目统一事件接口送达正常，且拒绝携带 otp/raw_log 等敏感字段")
+            print("[8/10] 自有项目统一事件接口送达正常，且拒绝携带 otp/raw_log 等敏感字段")
+
+            # 9. app.notice / task.finished dedicated card styles over the same unified event API
+            st_notice, b_notice = _http_post_json(
+                f"{base_url}/api/v1/events",
+                {
+                    "event_id": "iykyk-notice-2026-12-10",
+                    "event_type": "app.notice",
+                    "environment": "prod",
+                    "title": "IYKYK 新谜题已发布",
+                    "summary": "第 128 期谜题上线，答案将在 24 小时后公布",
+                    "url": "https://iykyk.xlumi.cn",
+                    "meta": {"project_id": "iykyk", "kind": "content"},
+                },
+                headers={"Authorization": "Bearer demo-apps-token"},
+            )
+            assert st_notice == 202 and b_notice["status"] == "enqueued", b_notice
+
+            st_task, b_task = _http_post_json(
+                f"{base_url}/api/v1/events",
+                {
+                    "event_id": "etscaper-task-2026-12-10",
+                    "event_type": "task.finished",
+                    "environment": "prod",
+                    "title": "ETScaper 试卷同步",
+                    "summary": "同步 3 份新试卷，OCR 校验全部通过",
+                    "url": "https://etscaper.xlumi.cn",
+                    "meta": {"project_id": "etscaper", "task_id": "sync-1284", "duration_seconds": 184},
+                },
+                headers={"Authorization": "Bearer demo-apps-token"},
+            )
+            assert st_task == 202 and b_task["status"] == "enqueued", b_task
+            engine.drain_due_deliveries()
+            assert len(mock_dt.messages) == 9
+            print("[9/10] app.notice（蓝）与 task.finished（绿）按专属版式送达")
+
+            # 10. Active probe monitor: ok card (alert_on_success) -> 3 consecutive failures -> recovery
+            probe_target.status_code = 200
+            probe_db = str(Path(tmpdir) / "probe-demo.sqlite3")
+            probe_engine = NotifyEngine(
+                _build_probe_demo_config(probe_db, cfg.dingtalk, probe_target.health_url),
+                clock=clock,
+            )
+            try:
+                first_probe = probe_engine.run_monitor_check()
+                assert any(r.reason == "probe_ok_alert" for r in first_probe), first_probe
+                assert probe_target.hits == 1, probe_target.hits
+                probe_engine.drain_due_deliveries()
+                assert len(mock_dt.messages) == 10
+
+                probe_target.status_code = 500
+                for _ in range(2):
+                    clock.advance(minutes=3)
+                    below_threshold = probe_engine.run_monitor_check()
+                    assert all(r.status == "suppressed" for r in below_threshold), below_threshold
+                clock.advance(minutes=3)
+                third_failure = probe_engine.run_monitor_check()
+                assert any(r.reason == "probe_down" for r in third_failure), third_failure
+                probe_engine.drain_due_deliveries()
+                assert len(mock_dt.messages) == 11
+
+                probe_target.status_code = 200
+                clock.advance(minutes=3)
+                recovered = probe_engine.run_monitor_check()
+                assert any(r.reason == "probe_recovered" for r in recovered), recovered
+                probe_engine.drain_due_deliveries()
+                assert len(mock_dt.messages) == 12
+            finally:
+                probe_engine.close()
+            print("[10/10] 主动探活：正常卡 -> 连续 3 次失败才报不可达 -> 恢复卡")
 
             print(f"\n=== 共送达 {len(mock_dt.messages)} 条钉钉消息（已核验 HMAC 加签） ===")
             for idx, msg in enumerate(mock_dt.messages, start=1):
@@ -520,4 +655,5 @@ def run_demo() -> int:
             httpd.shutdown()
             httpd.server_close()
             engine.close()
+            probe_target.close()
             mock_dt.close()

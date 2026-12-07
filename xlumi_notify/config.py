@@ -10,9 +10,11 @@ from typing import Any
 
 from .models import (
     AppConfig,
+    DEFAULT_MONITOR_KIND,
     DingTalkConfig,
     DockerContainerConfig,
     GitHubRepoRule,
+    MONITOR_KINDS,
     MonitorConfig,
     ProjectRuntimeConfig,
     SourceConfig,
@@ -76,6 +78,21 @@ def _env_csv(name: str) -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env_str(name)
+    if not raw:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _json_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _normalize_workflow_path(path: str) -> str:
@@ -309,6 +326,7 @@ def load_config(
         )
 
     monitors: list[MonitorConfig] = []
+    default_alert_on_success = _env_bool("XLUMI_NOTIFY_ALERT_ON_SUCCESS", False)
     for item in raw.get("monitors", []):
         monitor_id = str(item.get("id", "")).strip()
         name = str(item.get("name", "")).strip() or monitor_id
@@ -323,6 +341,30 @@ def load_config(
         action_url = str(item.get("action_url") or "").strip() or None
         if action_url and not (action_url.startswith("http://") or action_url.startswith("https://")):
             raise ConfigError(f"Invalid action_url for monitor {monitor_id!r}: {action_url!r}")
+
+        kind = str(item.get("kind") or DEFAULT_MONITOR_KIND).strip().lower()
+        if kind not in MONITOR_KINDS:
+            raise ConfigError(
+                f"Invalid kind for monitor {monitor_id!r}: {kind!r} (expected one of {list(MONITOR_KINDS)})"
+            )
+        probe_url = str(item.get("probe_url") or "").strip() or None
+        if probe_url and not (probe_url.startswith("http://") or probe_url.startswith("https://")):
+            raise ConfigError(f"Invalid probe_url for monitor {monitor_id!r}: {probe_url!r}")
+        if kind == "probe" and not probe_url:
+            raise ConfigError(f"probe_url is required for probe monitor {monitor_id!r}")
+        probe_interval = int(item.get("probe_interval_seconds", 300))
+        probe_timeout = float(item.get("probe_timeout_seconds", 8.0))
+        failure_threshold = int(item.get("failure_threshold", 3))
+        cert_expiry_days = int(item.get("cert_expiry_days", 14))
+        if probe_interval <= 0:
+            raise ConfigError(f"Invalid probe_interval_seconds for monitor {monitor_id!r}: {probe_interval}")
+        if probe_timeout <= 0:
+            raise ConfigError(f"Invalid probe_timeout_seconds for monitor {monitor_id!r}: {probe_timeout}")
+        if failure_threshold <= 0:
+            raise ConfigError(f"Invalid failure_threshold for monitor {monitor_id!r}: {failure_threshold}")
+        if cert_expiry_days < 0:
+            raise ConfigError(f"Invalid cert_expiry_days for monitor {monitor_id!r}: {cert_expiry_days}")
+
         monitors.append(
             MonitorConfig(
                 id=monitor_id,
@@ -334,6 +376,14 @@ def load_config(
                 startup_grace_seconds=startup_grace,
                 runbook_hint=str(item.get("runbook_hint") or "").strip(),
                 action_url=action_url,
+                kind=kind,
+                project_id=str(item.get("project_id") or "").strip(),
+                probe_url=probe_url,
+                probe_interval_seconds=probe_interval,
+                probe_timeout_seconds=probe_timeout,
+                failure_threshold=failure_threshold,
+                cert_expiry_days=cert_expiry_days,
+                alert_on_success=_json_bool(item.get("alert_on_success"), default_alert_on_success),
             )
         )
 
