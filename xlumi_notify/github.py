@@ -79,26 +79,72 @@ def parse_github_webhook(
     """Filter and normalize a GitHub webhook payload.
 
     Returns (status_tag, NormalizedEvent | None).
+
+    Handled families: ``workflow_run.completed`` (部署 + 发版工作流)、``release.published``、
+    ``pull_request``（开/合并/关）与 ``issues``（开/关，默认只报新开）。
     """
     ev = event_name.strip().lower()
     if ev == "ping":
         return ("pong", None)
-    if ev != "workflow_run":
-        return ("ignored:unsupported_event", None)
+    if ev == "workflow_run":
+        return _parse_workflow_run(payload=payload, config=config, clock=clock, delivery_id=delivery_id)
+    if ev == "release":
+        return _parse_release(payload=payload, config=config, clock=clock, delivery_id=delivery_id)
+    if ev == "pull_request":
+        return _parse_pull_request(payload=payload, config=config, clock=clock, delivery_id=delivery_id)
+    if ev == "issues":
+        return _parse_issues(payload=payload, config=config, clock=clock, delivery_id=delivery_id)
+    return ("ignored:unsupported_event", None)
 
+
+def _repo_and_rule(
+    payload: dict[str, Any],
+    config: AppConfig,
+) -> tuple[str, GitHubRepoRule | None]:
+    repo_obj = payload.get("repository")
+    if not isinstance(repo_obj, dict):
+        return ("ignored:malformed_payload", None)
+    rule = _find_repo_rule(str(repo_obj.get("full_name") or "").strip(), config.github_repos)
+    if rule is None:
+        return ("ignored:repo_not_configured", None)
+    return ("matched", rule)
+
+
+def _is_release_run(run_obj: dict[str, Any], rule: GitHubRepoRule) -> bool:
+    if rule.release_workflow_path:
+        if _normalize_workflow_path(str(run_obj.get("path") or "")) == _normalize_workflow_path(
+            rule.release_workflow_path
+        ):
+            return True
+    if rule.release_workflow_name:
+        name = str(run_obj.get("name") or "").strip().lower()
+        if name and name == rule.release_workflow_name.strip().lower():
+            return True
+    return False
+
+
+def _parse_workflow_run(
+    *,
+    payload: dict[str, Any],
+    config: AppConfig,
+    clock: Clock,
+    delivery_id: str | None,
+) -> tuple[str, NormalizedEvent | None]:
     action = str(payload.get("action") or "").strip().lower()
     if action != "completed":
         return ("ignored:action_not_completed", None)
 
-    repo_obj = payload.get("repository")
+    repo_tag, rule = _repo_and_rule(payload, config)
+    if rule is None:
+        return (repo_tag, None)
     run_obj = payload.get("workflow_run")
-    if not isinstance(repo_obj, dict) or not isinstance(run_obj, dict):
+    if not isinstance(run_obj, dict):
         return ("ignored:malformed_payload", None)
 
-    full_name = str(repo_obj.get("full_name") or "").strip()
-    rule = _find_repo_rule(full_name, config.github_repos)
-    if rule is None:
-        return ("ignored:repo_not_configured", None)
+    is_release = _is_release_run(run_obj, rule)
+    workflow_path = _normalize_workflow_path(str(run_obj.get("path") or ""))
+    if not is_release and workflow_path != _normalize_workflow_path(rule.workflow_path):
+        return ("ignored:workflow_mismatch", None)
 
     # Tag-triggered runs carry head_branch=null: the run is still a deploy from this
     # repo's configured workflow, so label it "tag" instead of dropping it.
@@ -106,17 +152,24 @@ def parse_github_webhook(
     is_tag_run = not branch
     if is_tag_run:
         branch_label = "tag"
+    elif branch != rule.branch and not is_release:
+        return ("ignored:branch_mismatch", None)
     else:
-        if branch != rule.branch:
-            return ("ignored:branch_mismatch", None)
         branch_label = branch
 
-    workflow_path = _normalize_workflow_path(str(run_obj.get("path") or ""))
-    if workflow_path != _normalize_workflow_path(rule.workflow_path):
-        return ("ignored:workflow_mismatch", None)
-
     conclusion = str(run_obj.get("conclusion") or "").strip().lower()
-    if conclusion == "success":
+    if is_release:
+        if conclusion == "success":
+            event_type = "deploy.released"
+            severity = "info"
+            summary_prefix = "发版工作流成功"
+        elif conclusion in FAILURE_CONCLUSIONS:
+            event_type = "deploy.release_failed"
+            severity = "error"
+            summary_prefix = f"发版工作流失败（{conclusion}）"
+        else:
+            return ("ignored:conclusion_ignored", None)
+    elif conclusion == "success":
         event_type = "deploy.succeeded"
         severity = "info"
         summary_prefix = "部署成功"
@@ -152,10 +205,7 @@ def parse_github_webhook(
     actor = str(actor_obj.get("login") or "").strip() if isinstance(actor_obj, dict) else ""
 
     occurred_raw = run_obj.get("updated_at") or run_obj.get("run_started_at")
-    try:
-        occurred_dt = parse_iso_datetime(str(occurred_raw)) if occurred_raw else clock.now()
-    except ValueError:
-        occurred_dt = clock.now()
+    occurred_dt = _occurred(occurred_raw, clock)
 
     duration_seconds: int | None = None
     started_raw = run_obj.get("run_started_at")
@@ -168,7 +218,7 @@ def parse_github_webhook(
         except ValueError:
             duration_seconds = None
 
-    if event_type == "deploy.succeeded":
+    if event_type in ("deploy.succeeded", "deploy.released"):
         primary_url = site_url
         secondary_url = run_url
     else:
@@ -198,6 +248,8 @@ def parse_github_webhook(
             "display_name": rule.display_name,
             "branch": branch_label,
             "workflow_path": workflow_path,
+            "workflow_name": str(run_obj.get("name") or ""),
+            "kind": "release" if is_release else "deploy",
             "run_id": run_id,
             "run_attempt": run_attempt,
             "conclusion": conclusion,
@@ -208,3 +260,205 @@ def parse_github_webhook(
         },
     )
     return ("matched", event)
+
+
+def _occurred(raw: Any, clock: Clock):
+    try:
+        return parse_iso_datetime(str(raw)) if raw else clock.now()
+    except ValueError:
+        return clock.now()
+
+
+def _parse_release(
+    *,
+    payload: dict[str, Any],
+    config: AppConfig,
+    clock: Clock,
+    delivery_id: str | None,
+) -> tuple[str, NormalizedEvent | None]:
+    action = str(payload.get("action") or "").strip().lower()
+    if action != "published":
+        return ("ignored:action_not_published", None)
+    repo_tag, rule = _repo_and_rule(payload, config)
+    if rule is None:
+        return (repo_tag, None)
+    release_obj = payload.get("release")
+    if not isinstance(release_obj, dict):
+        return ("ignored:malformed_payload", None)
+
+    tag = str(release_obj.get("tag_name") or "").strip()
+    release_name = _first_line(release_obj.get("name"), 80)
+    release_id = release_obj.get("id")
+    if release_id is None and not tag:
+        return ("ignored:missing_release_id", None)
+    key_part = release_id if release_id is not None else tag
+    actor_obj = payload.get("sender")
+    actor = str(actor_obj.get("login") or "").strip() if isinstance(actor_obj, dict) else ""
+    prerelease = bool(release_obj.get("prerelease"))
+    occurred_dt = _occurred(release_obj.get("published_at") or release_obj.get("created_at"), clock)
+    body = _first_line(release_obj.get("body"), 100)
+    summary_parts = ["发版发布", f"{rule.display_name} {tag}".strip()]
+    if release_name:
+        summary_parts.append(release_name)
+    if body:
+        summary_parts.append(body)
+    return (
+        "matched",
+        NormalizedEvent(
+            source_id="github-deploy",
+            event_key=f"release:{rule.repo.lower()}:{key_part}",
+            event_type="deploy.release_published",
+            environment=rule.environment,
+            severity="info",
+            title=f"{rule.display_name} 发版 {tag}".strip(),
+            summary=" · ".join(summary_parts),
+            occurred_at=format_iso_datetime(occurred_dt),
+            url=_safe_http_url(release_obj.get("html_url")) or _safe_http_url(rule.site_url),
+            secondary_url=_safe_http_url(rule.site_url),
+            source_delivery_id=delivery_id.strip() if isinstance(delivery_id, str) and delivery_id.strip() else None,
+            meta={
+                "repo": rule.repo,
+                "display_name": rule.display_name,
+                "kind": "release",
+                "tag": tag,
+                "release_name": release_name,
+                "prerelease": prerelease,
+                "actor": actor,
+                "release_id": release_id,
+            },
+        ),
+    )
+
+
+def _collab_allowed(rule: GitHubRepoRule, kind: str) -> bool:
+    return rule.collab_enabled and kind in rule.collab_events
+
+
+def _parse_pull_request(
+    *,
+    payload: dict[str, Any],
+    config: AppConfig,
+    clock: Clock,
+    delivery_id: str | None,
+) -> tuple[str, NormalizedEvent | None]:
+    repo_tag, rule = _repo_and_rule(payload, config)
+    if rule is None:
+        return (repo_tag, None)
+    pr_obj = payload.get("pull_request")
+    if not isinstance(pr_obj, dict):
+        return ("ignored:malformed_payload", None)
+    if not rule.collab_enabled:
+        return ("ignored:collab_disabled", None)
+
+    action = str(payload.get("action") or "").strip().lower()
+    merged = bool(pr_obj.get("merged"))
+    if action == "closed" and merged:
+        kind = "pr_merged"
+    elif action == "opened":
+        kind = "pr_opened"
+    elif action == "closed":
+        kind = "pr_closed"
+    else:
+        return ("ignored:action_not_tracked", None)
+    if not _collab_allowed(rule, kind):
+        return ("ignored:collab_event_disabled", None)
+
+    number = pr_obj.get("number")
+    if number is None:
+        return ("ignored:missing_number", None)
+    title = _first_line(pr_obj.get("title"), 90)
+    user_obj = pr_obj.get("user")
+    author = str(user_obj.get("login") or "").strip() if isinstance(user_obj, dict) else ""
+    actor_obj = payload.get("sender")
+    actor = str(actor_obj.get("login") or "").strip() if isinstance(actor_obj, dict) else ""
+    label = {"pr_merged": "PR 已合并", "pr_opened": "新 PR", "pr_closed": "PR 已关闭"}[kind]
+    occurred_dt = _occurred(pr_obj.get("merged_at") or pr_obj.get("updated_at"), clock)
+    event_type = f"collab.{kind}"
+    return (
+        "matched",
+        NormalizedEvent(
+            source_id="github-collab",
+            event_key=f"pr:{rule.repo.lower()}:{number}:{kind}",
+            event_type=event_type,
+            environment=rule.environment,
+            severity="info",
+            title=f"{rule.display_name} {label} #{number}",
+            summary=" · ".join(part for part in (label, title, f"@{author}" if author else "") if part),
+            occurred_at=format_iso_datetime(occurred_dt),
+            url=_safe_http_url(pr_obj.get("html_url")),
+            secondary_url=_safe_http_url(rule.site_url),
+            source_delivery_id=delivery_id.strip() if isinstance(delivery_id, str) and delivery_id.strip() else None,
+            meta={
+                "repo": rule.repo,
+                "display_name": rule.display_name,
+                "kind": kind,
+                "number": number,
+                "title": title,
+                "author": author,
+                "actor": actor,
+                "merged": merged,
+            },
+        ),
+    )
+
+
+def _parse_issues(
+    *,
+    payload: dict[str, Any],
+    config: AppConfig,
+    clock: Clock,
+    delivery_id: str | None,
+) -> tuple[str, NormalizedEvent | None]:
+    repo_tag, rule = _repo_and_rule(payload, config)
+    if rule is None:
+        return (repo_tag, None)
+    issue_obj = payload.get("issue")
+    if not isinstance(issue_obj, dict):
+        return ("ignored:malformed_payload", None)
+    if not rule.collab_enabled:
+        return ("ignored:collab_disabled", None)
+    if isinstance(issue_obj.get("pull_request"), dict):
+        return ("ignored:issue_is_pull_request", None)
+
+    action = str(payload.get("action") or "").strip().lower()
+    if action == "opened":
+        kind = "issue_opened"
+    elif action == "closed":
+        kind = "issue_closed"
+    else:
+        return ("ignored:action_not_tracked", None)
+    if not _collab_allowed(rule, kind):
+        return ("ignored:collab_event_disabled", None)
+
+    number = issue_obj.get("number")
+    if number is None:
+        return ("ignored:missing_number", None)
+    title = _first_line(issue_obj.get("title"), 90)
+    user_obj = issue_obj.get("user")
+    author = str(user_obj.get("login") or "").strip() if isinstance(user_obj, dict) else ""
+    label = {"issue_opened": "新 Issue", "issue_closed": "Issue 已关闭"}[kind]
+    occurred_dt = _occurred(issue_obj.get("updated_at") or issue_obj.get("created_at"), clock)
+    return (
+        "matched",
+        NormalizedEvent(
+            source_id="github-collab",
+            event_key=f"issue:{rule.repo.lower()}:{number}:{kind}",
+            event_type=f"collab.{kind}",
+            environment=rule.environment,
+            severity="info",
+            title=f"{rule.display_name} {label} #{number}",
+            summary=" · ".join(part for part in (label, title, f"@{author}" if author else "") if part),
+            occurred_at=format_iso_datetime(occurred_dt),
+            url=_safe_http_url(issue_obj.get("html_url")),
+            secondary_url=_safe_http_url(rule.site_url),
+            source_delivery_id=delivery_id.strip() if isinstance(delivery_id, str) and delivery_id.strip() else None,
+            meta={
+                "repo": rule.repo,
+                "display_name": rule.display_name,
+                "kind": kind,
+                "number": number,
+                "title": title,
+                "author": author,
+            },
+        ),
+    )

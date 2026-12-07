@@ -6,7 +6,14 @@
       "branch": "main",
       "workflow_path": ".github/workflows/deploy.yml",
       "site_url": "https://xlumi.cn",
-      "environment": "prod"
+      "environment": "prod",
+      "release_workflow_path": ".github/workflows/release.yml",
+      "collab": true,
+      "collab_events": [
+        "pr_merged",
+        "pr_opened",
+        "issue_opened"
+      ]
     },
     {
       "repo": "Lu-Mine/xLumi-ID",
@@ -14,7 +21,14 @@
       "branch": "main",
       "workflow_path": ".github/workflows/deploy.yml",
       "site_url": "https://id.xlumi.cn",
-      "environment": "prod"
+      "environment": "prod",
+      "release_workflow_path": ".github/workflows/release.yml",
+      "collab": true,
+      "collab_events": [
+        "pr_merged",
+        "pr_opened",
+        "issue_opened"
+      ]
     },
     {
       "repo": "Lu-Mine/polumix",
@@ -22,7 +36,14 @@
       "branch": "master",
       "workflow_path": ".github/workflows/deploy.yml",
       "site_url": "https://plm.xlumi.cn",
-      "environment": "prod"
+      "environment": "prod",
+      "release_workflow_path": ".github/workflows/release.yml",
+      "collab": true,
+      "collab_events": [
+        "pr_merged",
+        "pr_opened",
+        "issue_opened"
+      ]
     },
     {
       "repo": "Lu-Mine/Synconym",
@@ -30,7 +51,14 @@
       "branch": "master",
       "workflow_path": ".github/workflows/deploy.yml",
       "site_url": "https://syn.xlumi.cn",
-      "environment": "prod"
+      "environment": "prod",
+      "release_workflow_path": ".github/workflows/release.yml",
+      "collab": true,
+      "collab_events": [
+        "pr_merged",
+        "pr_opened",
+        "issue_opened"
+      ]
     }
   ],
   "sources": [
@@ -147,11 +175,20 @@
       "default_branch": "main",
       "site_url": "https://xlumi.cn",
       "systemd_units": [
-        { "unit": "xlumi.service", "allow_restart": true, "description": "xLumi Next.js 主站" }
+        {
+          "unit": "xlumi.service",
+          "allow_restart": true,
+          "description": "xLumi Next.js 主站"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:3500/healthz", "https://xlumi.cn/healthz"],
-      "log_paths": ["/www/wwwlogs/xlumi.cn.error.log"],
+      "health_urls": [
+        "http://127.0.0.1:3500/healthz",
+        "https://xlumi.cn/healthz"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/xlumi.cn.error.log"
+      ],
       "todo_prefix": "[xLumi]"
     },
     {
@@ -161,11 +198,20 @@
       "default_branch": "main",
       "site_url": "https://id.xlumi.cn",
       "systemd_units": [
-        { "unit": "xlumi-id.service", "allow_restart": true, "description": "xLumi ID 统一身份认证" }
+        {
+          "unit": "xlumi-id.service",
+          "allow_restart": true,
+          "description": "xLumi ID 统一身份认证"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:3100/healthz", "https://id.xlumi.cn/"],
-      "log_paths": ["/www/wwwlogs/id.xlumi.cn.error.log"],
+      "health_urls": [
+        "http://127.0.0.1:3100/healthz",
+        "https://id.xlumi.cn/"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/id.xlumi.cn.error.log"
+      ],
       "wiki_folder": "xLumi-ID",
       "todo_prefix": "[xLumi-ID]"
     },
@@ -176,11 +222,20 @@
       "default_branch": "main",
       "site_url": "https://n0t1fy.xlumi.cn",
       "systemd_units": [
-        { "unit": "xlumi-notify.service", "allow_restart": false, "description": "通知与 Lumi 机器人服务（避免自杀式重启）" }
+        {
+          "unit": "xlumi-notify.service",
+          "allow_restart": false,
+          "description": "通知与 Lumi 机器人服务（避免自杀式重启）"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:8787/healthz", "https://n0t1fy.xlumi.cn/healthz"],
-      "log_paths": ["/www/wwwlogs/n0t1fy.xlumi.cn.error.log"],
+      "health_urls": [
+        "http://127.0.0.1:8787/healthz",
+        "https://n0t1fy.xlumi.cn/healthz"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/n0t1fy.xlumi.cn.error.log"
+      ],
       "wiki_folder": "xLumi-Notify",
       "todo_prefix": "[xLumi-Notify]"
     },
@@ -191,15 +246,31 @@
       "default_branch": "master",
       "site_url": "https://ets.xlumi.cn",
       "systemd_units": [
-        { "unit": "etscaper.service", "allow_restart": true, "description": "ETScaper FastAPI 服务" },
-        { "unit": "etscaper-heartbeat.timer", "allow_restart": false, "description": "ETScaper 心跳定时器" }
+        {
+          "unit": "etscaper.service",
+          "allow_restart": true,
+          "description": "ETScaper FastAPI 服务"
+        },
+        {
+          "unit": "etscaper-heartbeat.timer",
+          "allow_restart": false,
+          "description": "ETScaper 心跳定时器"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:8010/healthz", "https://ets.xlumi.cn/healthz"],
-      "log_paths": ["/www/wwwlogs/etscaper-app-error.log", "/www/wwwlogs/etscaper-app.log"],
+      "health_urls": [
+        "http://127.0.0.1:8010/healthz",
+        "https://ets.xlumi.cn/healthz"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/etscaper-app-error.log",
+        "/www/wwwlogs/etscaper-app.log"
+      ],
       "wiki_folder": "ETScaper",
       "todo_prefix": "[ETScaper]",
-      "monitor_ids": ["etscaper-health"]
+      "monitor_ids": [
+        "etscaper-health"
+      ]
     },
     {
       "project_id": "polumix",
@@ -208,11 +279,20 @@
       "default_branch": "master",
       "site_url": "https://plm.xlumi.cn",
       "systemd_units": [
-        { "unit": "plm.service", "allow_restart": true, "description": "Polumix Next.js 服务" }
+        {
+          "unit": "plm.service",
+          "allow_restart": true,
+          "description": "Polumix Next.js 服务"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:3400/healthz", "https://plm.xlumi.cn/"],
-      "log_paths": ["/www/wwwlogs/plm.xlumi.cn.error.log"],
+      "health_urls": [
+        "http://127.0.0.1:3400/healthz",
+        "https://plm.xlumi.cn/"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/plm.xlumi.cn.error.log"
+      ],
       "wiki_folder": "Polumix",
       "todo_prefix": "[Polumix]"
     },
@@ -223,11 +303,20 @@
       "default_branch": "master",
       "site_url": "https://syn.xlumi.cn",
       "systemd_units": [
-        { "unit": "syn.service", "allow_restart": true, "description": "Synconym 实时游戏服务" }
+        {
+          "unit": "syn.service",
+          "allow_restart": true,
+          "description": "Synconym 实时游戏服务"
+        }
       ],
       "docker_containers": [],
-      "health_urls": ["http://127.0.0.1:3200/healthz", "https://syn.xlumi.cn/healthz"],
-      "log_paths": ["/www/wwwlogs/syn.xlumi.cn.error.log"],
+      "health_urls": [
+        "http://127.0.0.1:3200/healthz",
+        "https://syn.xlumi.cn/healthz"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/syn.xlumi.cn.error.log"
+      ],
       "wiki_folder": "Synconym",
       "todo_prefix": "[Synconym]"
     },
@@ -240,7 +329,9 @@
       "systemd_units": [],
       "docker_containers": [],
       "health_urls": [],
-      "log_paths": ["/www/wwwlogs/iykyk.xlumi.cn.error.log"],
+      "log_paths": [
+        "/www/wwwlogs/iykyk.xlumi.cn.error.log"
+      ],
       "wiki_folder": "IYKYK",
       "todo_prefix": "[IYKYK]"
     },
@@ -253,7 +344,9 @@
       "systemd_units": [],
       "docker_containers": [],
       "health_urls": [],
-      "log_paths": ["/www/wwwlogs/hbd.xlumi.cn.error.log"],
+      "log_paths": [
+        "/www/wwwlogs/hbd.xlumi.cn.error.log"
+      ],
       "wiki_folder": "Orrery",
       "todo_prefix": "[Orrery]"
     },
@@ -303,18 +396,50 @@
       "default_branch": "main",
       "site_url": "https://api.xlumi.cn",
       "systemd_units": [
-        { "unit": "nginx.service", "allow_restart": false, "description": "Nginx 反向代理（高危基础服务，禁止机器人直接重启）" },
-        { "unit": "wb2api-lightcone-socks.service", "allow_restart": true, "description": "Lightcone SOCKS5 隧道" },
-        { "unit": "wb2api-lightcone-http.service", "allow_restart": true, "description": "Lightcone HTTP 代理" }
+        {
+          "unit": "nginx.service",
+          "allow_restart": false,
+          "description": "Nginx 反向代理（高危基础服务，禁止机器人直接重启）"
+        },
+        {
+          "unit": "wb2api-lightcone-socks.service",
+          "allow_restart": true,
+          "description": "Lightcone SOCKS5 隧道"
+        },
+        {
+          "unit": "wb2api-lightcone-http.service",
+          "allow_restart": true,
+          "description": "Lightcone HTTP 代理"
+        }
       ],
       "docker_containers": [
-        { "name": "magpie", "allow_restart": true, "description": "Magpie AI 网关容器" },
-        { "name": "wb2api", "allow_restart": true, "description": "WorkBuddy2API 面板容器" },
-        { "name": "mihomo", "allow_restart": true, "description": "Mihomo 出站代理容器" }
+        {
+          "name": "magpie",
+          "allow_restart": true,
+          "description": "Magpie AI 网关容器"
+        },
+        {
+          "name": "wb2api",
+          "allow_restart": true,
+          "description": "WorkBuddy2API 面板容器"
+        },
+        {
+          "name": "mihomo",
+          "allow_restart": true,
+          "description": "Mihomo 出站代理容器"
+        }
       ],
-      "health_urls": ["http://127.0.0.1:8318/healthz"],
-      "log_paths": ["/www/wwwlogs/api.xlumi.cn.error.log", "/www/wwwlogs/magpie-catalog-error.log"],
-      "monitor_ids": ["ecs-pg-backup", "ecs-sqlite-backup"],
+      "health_urls": [
+        "http://127.0.0.1:8318/healthz"
+      ],
+      "log_paths": [
+        "/www/wwwlogs/api.xlumi.cn.error.log",
+        "/www/wwwlogs/magpie-catalog-error.log"
+      ],
+      "monitor_ids": [
+        "ecs-pg-backup",
+        "ecs-sqlite-backup"
+      ],
       "wiki_folder": "基础设施与网关"
     }
   ]

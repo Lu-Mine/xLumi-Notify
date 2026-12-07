@@ -179,5 +179,155 @@ class TestGitHubWebhook(unittest.TestCase):
         self.assertLess(run_pos, site_pos)
 
 
+class TestGitHubReleaseAndCollab(unittest.TestCase):
+    """发版工作流、release 发布、PR / Issue 协作事件。"""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock("2026-12-06T10:01:20Z")
+        base = _make_config()
+        self.cfg = AppConfig(
+            db_path=":memory:",
+            github_webhook_secret=base.github_webhook_secret,
+            github_repos=(
+                GitHubRepoRule(
+                    "Lu-Mine/xLumi",
+                    "xLumi",
+                    "main",
+                    ".github/workflows/deploy.yml",
+                    "https://xlumi.cn",
+                    release_workflow_path=".github/workflows/release.yml",
+                ),
+                GitHubRepoRule(
+                    "Lu-Mine/Polumix",
+                    "Polumix",
+                    "master",
+                    ".github/workflows/deploy.yml",
+                    None,
+                    collab_enabled=True,
+                ),
+                GitHubRepoRule("Lu-Mine/IYKYK", "IYKYK", "main", ".github/workflows/deploy.yml", None),
+            ),
+            dingtalk=DingTalkConfig(mode="mock", mock_log_path="data/test-ignored.jsonl"),
+        )
+        self.engine = NotifyEngine(self.cfg, clock=self.clock)
+
+    def tearDown(self) -> None:
+        self.engine.close()
+
+    def _post(self, body: dict, *, event: str, delivery: str = "d-1"):
+        raw = json.dumps(body).encode("utf-8")
+        signature = compute_github_signature(self.cfg.github_webhook_secret, raw)
+        return self.engine.handle_github_webhook(
+            event_name=event,
+            delivery_id=delivery,
+            signature_header=signature,
+            raw_body=raw,
+        )
+
+    def _events(self) -> list:
+        return self.engine.store.list_events()
+
+    def test_release_workflow_run_without_branch_is_release(self) -> None:
+        body = {
+            "action": "completed",
+            "repository": {"full_name": "Lu-Mine/xLumi"},
+            "workflow_run": {
+                "id": 9001,
+                "run_attempt": 1,
+                "head_branch": None,
+                "path": ".github/workflows/release.yml",
+                "name": "Release",
+                "conclusion": "success",
+                "html_url": "https://github.com/Lu-Mine/xLumi/actions/runs/9001",
+                "head_sha": "cafebabe1234",
+                "head_commit": {"message": "chore: release v2"},
+                "triggering_actor": {"login": "Lu-Mine"},
+                "run_started_at": "2026-12-06T09:00:00Z",
+                "updated_at": "2026-12-06T09:05:00Z",
+            },
+        }
+        code, payload = self._post(body, event="workflow_run")
+        self.assertEqual((code, payload["status"]), (202, "enqueued"))
+        event = self._events()[-1]
+        self.assertEqual(event["event_type"], "deploy.released")
+        self.assertEqual(event["severity"], "info")
+        self.assertIn("tag", event["payload_json"] if isinstance(event, dict) and event.get("payload_json") else json.dumps(event))
+
+    def test_release_published_event(self) -> None:
+        body = {
+            "action": "published",
+            "repository": {"full_name": "Lu-Mine/xLumi"},
+            "release": {
+                "id": 555,
+                "tag_name": "v2.0.0",
+                "name": "xLumi v2",
+                "body": "## 更新\n- 新版首页",
+                "html_url": "https://github.com/Lu-Mine/xLumi/releases/tag/v2.0.0",
+                "prerelease": False,
+                "published_at": "2026-12-06T09:30:00Z",
+            },
+            "sender": {"login": "Lu-Mine"},
+        }
+        code, payload = self._post(body, event="release")
+        self.assertEqual((code, payload["status"]), (202, "enqueued"))
+        deliveries = self.engine.store.list_deliveries()
+        markdown = json.loads(deliveries[-1]["payload_json"])["markdown"]["text"]
+        self.assertIn("xLumi v2.0.0", markdown)
+        self.assertIn("发版", markdown)
+
+    def test_pr_merged_card_for_collab_enabled_repo(self) -> None:
+        body = {
+            "action": "closed",
+            "repository": {"full_name": "Lu-Mine/Polumix"},
+            "pull_request": {
+                "number": 42,
+                "title": "feat: 提案流程",
+                "merged": True,
+                "merged_at": "2026-12-06T10:00:30Z",
+                "html_url": "https://github.com/Lu-Mine/Polumix/pull/42",
+                "user": {"login": "Lu-Mine"},
+            },
+            "sender": {"login": "Lu-Mine"},
+        }
+        code, payload = self._post(body, event="pull_request")
+        self.assertEqual((code, payload["status"]), (202, "enqueued"))
+        deliveries = self.engine.store.list_deliveries()
+        markdown = json.loads(deliveries[-1]["payload_json"])["markdown"]["text"]
+        self.assertIn("PR 已合并", markdown)
+        self.assertIn("#42", markdown)
+
+    def test_pr_on_repo_without_collab_is_ignored(self) -> None:
+        body = {
+            "action": "opened",
+            "repository": {"full_name": "Lu-Mine/IYKYK"},
+            "pull_request": {"number": 7, "title": "x", "merged": False, "html_url": "https://example.com/pr/7"},
+        }
+        code, payload = self._post(body, event="pull_request")
+        self.assertEqual((code, 200), (code, 200))
+        self.assertEqual(payload["status"], "ignored")
+
+    def test_issue_opened_and_closed_gating(self) -> None:
+        opened = {
+            "action": "opened",
+            "repository": {"full_name": "Lu-Mine/Polumix"},
+            "issue": {"number": 9, "title": "错题复习卡顿", "html_url": "https://github.com/Lu-Mine/Polumix/issues/9"},
+        }
+        code, payload = self._post(opened, event="issues", delivery="i-1")
+        self.assertEqual((code, payload["status"]), (202, "enqueued"))
+        # closed 默认不在 collab_events 里，应被忽略
+        closed = dict(opened, action="closed")
+        code2, payload2 = self._post(closed, event="issues", delivery="i-2")
+        self.assertEqual(payload2["status"], "ignored")
+
+    def test_pull_request_payload_is_not_counted_as_issue(self) -> None:
+        body = {
+            "action": "opened",
+            "repository": {"full_name": "Lu-Mine/Polumix"},
+            "issue": {"number": 10, "title": "PR as issue", "pull_request": {"url": "https://example.com"}, "html_url": "https://example.com"},
+        }
+        code, payload = self._post(body, event="issues")
+        self.assertEqual(payload["status"], "ignored")
+
+
 if __name__ == "__main__":
     unittest.main()

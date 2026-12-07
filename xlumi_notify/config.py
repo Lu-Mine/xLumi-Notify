@@ -10,6 +10,7 @@ from typing import Any
 
 from .models import (
     AppConfig,
+    DEFAULT_COLLAB_EVENTS,
     DEFAULT_MONITOR_KIND,
     DingTalkConfig,
     DockerContainerConfig,
@@ -291,6 +292,12 @@ def load_config(
         if site_url and not (site_url.startswith("http://") or site_url.startswith("https://")):
             raise ConfigError(f"Invalid site_url for {repo}: {site_url!r}")
         environment = str(item.get("environment") or "prod").strip()
+        release_path = str(item.get("release_workflow_path") or "").strip()
+        release_name = str(item.get("release_workflow_name") or "").strip()
+        collab_events_raw = item.get("collab_events")
+        collab_events = DEFAULT_COLLAB_EVENTS
+        if isinstance(collab_events_raw, list):
+            collab_events = tuple(str(x).strip() for x in collab_events_raw if str(x).strip())
         github_repos.append(
             GitHubRepoRule(
                 repo=repo,
@@ -299,6 +306,10 @@ def load_config(
                 workflow_path=workflow_path,
                 site_url=site_url,
                 environment=environment,
+                release_workflow_path=_normalize_workflow_path(release_path) if release_path else None,
+                release_workflow_name=release_name or None,
+                collab_enabled=_json_bool(item.get("collab"), False),
+                collab_events=collab_events,
             )
         )
 

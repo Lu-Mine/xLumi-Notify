@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+DEFAULT_COLLAB_EVENTS = ("pr_merged", "pr_opened", "issue_opened")
+
+
 @dataclass(frozen=True)
 class GitHubRepoRule:
     repo: str
@@ -14,6 +17,12 @@ class GitHubRepoRule:
     workflow_path: str = ".github/workflows/deploy.yml"
     site_url: str | None = None
     environment: str = "prod"
+    # 发版工作流（tag 触发时没有 head_branch，按 workflow 路径/名称命中即可）
+    release_workflow_path: str | None = None
+    release_workflow_name: str | None = None
+    # PR / Issue 协作事件：默认关闭，仓库配置里显式打开才报
+    collab_enabled: bool = False
+    collab_events: tuple[str, ...] = DEFAULT_COLLAB_EVENTS
 
 
 @dataclass(frozen=True)

@@ -260,6 +260,7 @@ EVENT_FAMILY_LABELS: dict[str, str] = {
     "task": "任务",
     "review": "审核",
     "app": "应用",
+    "collab": "协作",
     "magpie": "网关",
     "wb2api": "网关",
 }
@@ -413,9 +414,11 @@ def _standard_buttons(event: NormalizedEvent) -> tuple[tuple[str, str, str, str]
 
 
 def _style_deploy(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
-    is_ok = event.event_type == "deploy.succeeded"
+    is_release = event.event_type in ("deploy.released", "deploy.release_published", "deploy.release_failed")
+    is_ok = event.event_type in ("deploy.succeeded", "deploy.released", "deploy.release_published")
     display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
-    branch = str(event.meta.get("branch") or "-")
+    branch = str(event.meta.get("branch") or event.meta.get("tag") or "-")
+    branch_icon, branch_label = ("cat-tag", "版本") if is_release else ("cat-branch", "分支")
     attempt = event.meta.get("run_attempt")
     commit_sha = str(event.meta.get("commit_sha") or "-")
     commit_msg = _escape_md_inline(str(event.meta.get("commit_message") or ""))
@@ -423,6 +426,7 @@ def _style_deploy(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     conclusion = str(event.meta.get("conclusion") or "")
     duration_sec = event.meta.get("duration_seconds")
     duration_text = f"{int(duration_sec)}s" if isinstance(duration_sec, (int, float)) and duration_sec >= 0 else "-"
+    ok_label = ("发版成功" if is_release else "部署成功") if is_ok else ("发版失败" if is_release else "部署失败")
 
     detail_item: tuple[str, str, str] = ("", "", "")
     if attempt and int(attempt) > 1:
@@ -442,7 +446,7 @@ def _style_deploy(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     if is_ok:
         if event.url:
             buttons.append(("打开站点", event.url, event.url, "btn-site"))
-        if event.secondary_url:
+        if event.secondary_url and event.meta.get("run_id"):
             buttons.append(("运行记录", event.secondary_url, mobile_run_url or event.secondary_url, "btn-log"))
     else:
         if event.url:
@@ -453,19 +457,61 @@ def _style_deploy(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     return CardLayout(
         header_color="green" if is_ok else "red",
         type_icon_key="status-ok" if is_ok else "status-err",
-        label="部署成功" if is_ok else "部署失败",
-        header_title=f"{display_name} {'部署成功' if is_ok else '部署失败'}",
+        label=ok_label,
+        header_title=f"{display_name} {ok_label}",
         headline=commit_msg
-        or (f"{display_name} 生产部署已完成" if is_ok else f"{display_name} 部署失败（{conclusion}）"),
+        or (
+            f"{display_name} {branch} 发版完成"
+            if is_release and is_ok
+            else (f"{display_name} 生产部署已完成" if is_ok else f"{display_name} {ok_label}（{conclusion}）")
+        ),
         source_label="GitHub Actions",
         grid_items=(
-            ("cat-branch", "分支", branch),
+            (branch_icon, branch_label, branch),
             ("cat-env", "环境", event.environment),
             ("cat-commit", "提交", commit_sha),
             ("cat-clock", "耗时", duration_text if is_ok else (conclusion or duration_text)),
         ),
         detail_item=detail_item,
         buttons=tuple(buttons),
+    )
+
+
+def _style_collab(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """PR / Issue 协作事件：谁在哪个仓库动了哪一条。"""
+    kind = event.event_type.rsplit(".", 1)[-1]
+    label = {
+        "pr_merged": "PR 已合并",
+        "pr_opened": "新 PR",
+        "pr_closed": "PR 已关闭",
+        "issue_opened": "新 Issue",
+        "issue_closed": "Issue 已关闭",
+    }.get(kind, "协作事件")
+    display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
+    number = event.meta.get("number")
+    author = str(event.meta.get("author") or "-")
+    title = _escape_md_inline(str(event.meta.get("title") or ""))
+    return CardLayout(
+        header_color="blue",
+        type_icon_key="status-info",
+        label=label,
+        header_title=f"{display_name} {label}" + (f" #{number}" if number else ""),
+        headline=title or event.title,
+        source_label="GitHub",
+        grid_items=(
+            ("cat-info", "类型", "Pull Request" if kind.startswith("pr_") else "Issue"),
+            ("cat-user", "作者", author),
+            ("cat-source", "仓库", str(event.meta.get("repo") or "-")),
+            ("cat-env", "环境", event.environment),
+        ),
+        detail_item=("", "", ""),
+        buttons=tuple(
+            [
+                ("查看", event.url, event.url, "btn-site"),
+            ]
+            if event.url
+            else []
+        ),
     )
 
 
@@ -815,6 +861,15 @@ def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
 TYPE_STYLES: dict[str, TypeStyle] = {
     "deploy.succeeded": TypeStyle("部署", _style_deploy),
     "deploy.failed": TypeStyle("部署", _style_deploy),
+    "deploy.released": TypeStyle("部署", _style_deploy),
+    "deploy.release_failed": TypeStyle("部署", _style_deploy),
+    "deploy.release_published": TypeStyle("部署", _style_deploy),
+    "collab": TypeStyle("协作", _style_collab),
+    "collab.pr_opened": TypeStyle("协作", _style_collab),
+    "collab.pr_merged": TypeStyle("协作", _style_collab),
+    "collab.pr_closed": TypeStyle("协作", _style_collab),
+    "collab.issue_opened": TypeStyle("协作", _style_collab),
+    "collab.issue_closed": TypeStyle("协作", _style_collab),
     "monitor.overdue": TypeStyle("监控", _style_monitor),
     "monitor.failed": TypeStyle("监控", _style_monitor),
     "monitor.recovered": TypeStyle("监控", _style_monitor),
