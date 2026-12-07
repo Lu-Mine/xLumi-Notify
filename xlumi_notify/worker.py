@@ -35,6 +35,7 @@ from .magpie import poll_magpie_usage
 from .models import AppConfig, IngestResult, NormalizedEvent
 from .monitor import evaluate_monitors, process_monitor_event
 from .ops_probes import OpsProbeService
+from .wb2api_ops import Wb2apiOps
 from .run_view import (
     GitHubRunClient,
     find_repo_rule,
@@ -84,11 +85,17 @@ class NotifyEngine:
             config=config,
             run_client=self.run_client,
         )
+        self.wb2api_ops = Wb2apiOps(
+            config=config,
+            store=self.store,
+            clock=self.clock,
+        )
         self.bot_chat = BotChatHandler(
             config=config,
             get_status_fn=lambda limit: self.get_status_payload(limit=limit),
             cloud_client=self.dingtalk_cloud,
             ops_probes=self.ops_probes,
+            wb2api_ops=self.wb2api_ops,
         )
 
         self._wake_event = threading.Event()
@@ -147,6 +154,7 @@ class NotifyEngine:
     def _run_loop(self) -> None:
         next_monitor_check = 0.0
         next_magpie_check = self.clock.monotonic() + self.config.magpie.poll_seconds
+        next_wb2api_ops = self.clock.monotonic() + self.config.wb2api.ops_tick_seconds
         while not self._stop_event.is_set():
             try:
                 mono = self.clock.monotonic()
@@ -156,6 +164,9 @@ class NotifyEngine:
                 if self.config.magpie.enabled and mono >= next_magpie_check:
                     self.run_magpie_check()
                     next_magpie_check = mono + self.config.magpie.poll_seconds
+                if self.config.wb2api.enabled and mono >= next_wb2api_ops:
+                    self.run_wb2api_ops_tick()
+                    next_wb2api_ops = mono + self.config.wb2api.ops_tick_seconds
                 self.drain_due_deliveries(max_batch=20)
             except Exception:
                 logger.exception("Unhandled error in background worker tick")
@@ -347,6 +358,14 @@ class NotifyEngine:
         if event is None:
             return None
         return self.ingest_normalized_event(event)
+
+    def run_wb2api_ops_tick(self) -> list[str]:
+        """到期暂停自动恢复、到期阈值调度自动还原；失败只记日志，不打断主循环。"""
+        try:
+            return self.wb2api_ops.run_due()
+        except Exception:  # noqa: BLE001
+            logger.exception("wb2api ops tick failed")
+            return []
 
     def process_one_delivery(self) -> str | None:
         """Attempt to send the next due delivery. Returns resulting status or None if queue empty."""

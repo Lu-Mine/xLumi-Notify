@@ -512,12 +512,44 @@ def load_config(
     )
     if wb2api_expiry_days < 0:
         raise ConfigError(f"Invalid wb2api expiry_warn_days: {wb2api_expiry_days}")
+    wb2api_burn_reserve = int(
+        raw_wb2api.get("burn_reserve_credits") or _env_int("WB2API_BURN_RESERVE_CREDITS", 10)
+    )
+    if wb2api_burn_reserve < 0:
+        raise ConfigError(f"Invalid wb2api burn_reserve_credits: {wb2api_burn_reserve}")
+    wb2api_burn_min = int(
+        raw_wb2api.get("burn_min_credits") or _env_int("WB2API_BURN_MIN_CREDITS", 50)
+    )
+    if wb2api_burn_min < 0:
+        raise ConfigError(f"Invalid wb2api burn_min_credits: {wb2api_burn_min}")
+    wb2api_gate_wait = float(
+        raw_wb2api.get("automation_gate_wait_seconds")
+        or _env_float("WB2API_AUTOMATION_GATE_WAIT_SECONDS", 240.0)
+    )
+    if wb2api_gate_wait < 0:
+        raise ConfigError(f"Invalid wb2api automation_gate_wait_seconds: {wb2api_gate_wait}")
+    wb2api_step_gap = float(
+        raw_wb2api.get("automation_step_gap_seconds")
+        or _env_float("WB2API_AUTOMATION_STEP_GAP_SECONDS", 5.0)
+    )
+    if wb2api_step_gap < 0:
+        raise ConfigError(f"Invalid wb2api automation_step_gap_seconds: {wb2api_step_gap}")
+    wb2api_ops_tick = float(
+        raw_wb2api.get("ops_tick_seconds") or _env_float("WB2API_OPS_TICK_SECONDS", 60.0)
+    )
+    if wb2api_ops_tick <= 0:
+        raise ConfigError(f"Invalid wb2api ops_tick_seconds: {wb2api_ops_tick}")
     wb2api = Wb2apiConfig(
         base_url=wb2api_url,
         api_key=str(raw_wb2api.get("api_key") or _env_str("WB2API_API_KEY")).strip(),
         timeout_seconds=wb2api_timeout,
         low_credit_threshold=wb2api_low_credit,
         expiry_warn_days=wb2api_expiry_days,
+        burn_reserve_credits=wb2api_burn_reserve,
+        burn_min_credits=wb2api_burn_min,
+        automation_gate_wait_seconds=wb2api_gate_wait,
+        automation_step_gap_seconds=wb2api_step_gap,
+        ops_tick_seconds=wb2api_ops_tick,
     )
 
     return AppConfig(

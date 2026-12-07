@@ -49,6 +49,19 @@
    - 每份视图都带一句由代码算好的 `summary`，模型只转述不估数；面板不可达或密钥不匹配时返回 `wb2api_unavailable` 与原因，未配置时返回 `wb2api_not_configured`，不会让机器人拿旧印象报数。
    - 面板响应带 15s 进程内缓存，连续追问不会反复打面板；只读能力，不产生任何推送。
 
+10. **Lumi 操作 wb2api（写接口 + 本地调度表）**
+    - [xlumi_notify/wb2api_ops.py](xlumi_notify/wb2api_ops.py) 是薄操作层：面板写接口（签到 / 旅行 / 活跃 / 保活 / 余额刷新 / 任务队列 / 暂停恢复 / 配置保存）都只做成原语，调度与确认策略在这一层。工具为 `operate_wb2api`，`action` 七选一，所有写动作默认 `confirm=false` 只出预检。
+    - `automation`：依次触发签到 → 旅行 → 活跃 → 保活 → 成长任务（扫描 + 队列）→ 余额刷新。面板五个批量入口共用一把防重入闸门（409「已有全量任务在执行中」），所以串行跑、遇 409 退避重试到 `WB2API_AUTOMATION_GATE_WAIT_SECONDS`；整轮在后台线程执行，工具立刻返回 job，`automation_status` 随时查每步状态，单步失败只标该步。
+    - `pause_account` / `resume_account`：面板的 pause 只关「参与选号」，签到 / 保活 / 余额刷新照常。面板没有「暂停几天」的语义，到期时间存在 SQLite `internal_state`，worker 每 `WB2API_OPS_TICK_SECONDS` 检查一次，到点自动 resume；服务重启不丢。
+    - `burn_expiring`：先按到期窗口算要烧的账号（只算 `credits_expiry_buckets` 落在窗口内的剩余积分），再把面板里能动的键往「先烧这些号」调：`prefer_expiring`、按域的 `reserve_credits_by_realm` 压到 `WB2API_BURN_RESERVE_CREDITS`、按域日额度归零、`account_priority.<uid>=1`、有单号日额度覆盖的才清掉。原值（含「原本不存在」）整体快照进 SQLite，到期次日 03:00 自动还原，`revert` 也可手动立刻还原。
+    - 阈值只改白名单键（`ALLOWED_CONFIG_PATTERNS`），读-改-写一次完成，面板 `api_key` 参与回写但不进任何返回、日志或模型上下文；改完回读实际值作为 `verified`。到期量低于 `WB2API_BURN_MIN_CREDITS`（默认 50）的号不进先烧层——每天签到攒下的零头也会在几天内到期，全塞进去等于把整个池都变成优先层。
+    - 积分按域计费，跨域不能互烧：如果某个域当天 0 请求，`burn_expiring` 会在 plan 里明说「降阈值只保证有该域请求时优先烧这些号」，不假装能烧掉。
+
+11. **Lumi 回答排版（确定性渲染 + 压缩）**
+    - wb2api 三份视图都带 `markdown` 字段：手机端 ≤3 列、短行、数字由代码格式化；`operate_wb2api` 的预检与执行回执同样带 `markdown`（暂停/恢复/自动化/还原各有固定版式）。
+    - [xlumi_notify/bot_chat.py](xlumi_notify/bot_chat.py) 的 `compose_rendered_reply`：本轮任何工具给出 `markdown` 就以它为准作为正文，模型自己重排的正文被丢弃，只保留最后一句「要不要 / 需要」类的下一步建议。模型经常把同一批数字重新排版一遍（顺序变、多一句总结），手机上又长又乱，这一层把版式固定下来。
+    - `normalize_chat_markdown` 现在会压缩连续空行（保留 1 行，表格前仍保证空行）、去掉行尾空格与首尾空行；系统提示同步收紧：正文 ≤12 行、表格 ≤3 列、同一组数字只写一次、不写「补充两点」这类复述段。
+
 ## 本地快速启动（无需真实密钥）
 
 环境要求：Python 3.10+（无额外依赖）。

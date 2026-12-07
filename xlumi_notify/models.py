@@ -128,13 +128,19 @@ class MagpieConfig:
 
 @dataclass(frozen=True)
 class Wb2apiConfig:
-    """WorkBuddy2API panel (read-only): credits, expiry buckets, usage and health."""
+    """WorkBuddy2API panel: read-only views plus the confirmation-gated write ops."""
 
     base_url: str = ""
     api_key: str = ""
     timeout_seconds: float = 8.0
     low_credit_threshold: int = 100
     expiry_warn_days: int = 7
+    # 快过期调度把 reserve 压到的下限；只有到期量 ≥ burn_min_credits 的号才改路由。
+    burn_reserve_credits: int = 10
+    burn_min_credits: int = 50
+    automation_gate_wait_seconds: float = 240.0
+    automation_step_gap_seconds: float = 5.0
+    ops_tick_seconds: float = 60.0
 
     @property
     def enabled(self) -> bool:

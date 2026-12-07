@@ -1,17 +1,18 @@
-"""WorkBuddy2API（wb2api）面板只读查询：账号积分、到期批次、用量与网关健康。
+"""WorkBuddy2API（wb2api）面板客户端：只读视图 + 受控写接口原语。
 
-只调面板的只读 GET，鉴权就是网关自己的 ``api_key``（``Authorization: Bearer``）：
-``overview`` / ``credit_history`` / ``usage`` / ``request_metrics``。所有会改变上游
-状态的接口（签到、任务领取、余额刷新、重启）一律不碰。
+鉴权就是网关自己的 ``api_key``（``Authorization: Bearer``）。读接口（overview /
+credit_history / usage / request_metrics）折成三份视图；写接口（签到、活跃、旅行、
+保活、余额刷新、任务队列、暂停/恢复选号、配置保存）只在这里做成薄原语，
+调度与确认策略放在 ``wb2api_ops.py``。
 
 面板返回的是原始结构（每个账号一条、每个请求一条），这里折成三份视图：
 
-- ``credits``：池总量 + 每号余额与到期批次 + 今日流水（消耗/入账/净变化）；
+- ``credits``：池总量 + 每号余额与到期批次 + 今日流水与今日计费；
 - ``usage``：一个窗口内的请求、token、缓存命中、耗时与按模型/账号的积分分摊；
 - ``health``：请求成功率、近期失败、账号池与代理出口状态。
 
-每份视图都带一句 ``summary``，数字由代码算好，模型只负责转述与解释，避免它把
-12000 积分说成 1200。
+每份视图都带 ``summary`` 与 ``markdown``：数字与排版由代码算好，模型只负责转述，
+避免它把 12000 积分说成 1200，也避免每次回答的版式都不一样。
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ OVERVIEW_PATH = "/panel/api/overview"
 CREDIT_HISTORY_PATH = "/panel/api/credit_history"
 USAGE_PATH = "/panel/api/usage"
 REQUEST_METRICS_PATH = "/panel/api/request_metrics"
+TASKS_QUEUE_PATH = "/panel/api/tasks/queue"
+CONFIG_PATH = "/panel/api/config"
 
 LEDGER_MAX_ENTRIES = 1000
 MAX_ACCOUNT_ROWS = 20
@@ -42,7 +45,17 @@ CACHE_TTL_SECONDS = 15.0
 
 
 class Wb2apiError(RuntimeError):
-    """面板不可达、鉴权失败或返回体不是预期结构。"""
+    """面板不可达、鉴权失败、批量闸门被占或返回体不是预期结构。"""
+
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+    @property
+    def busy(self) -> bool:
+        """面板的批量闸门被占（409）——同一步稍后重试即可。"""
+        return self.status == 409
 
 
 def _as_int(value: Any) -> int:
@@ -84,10 +97,79 @@ def _parse_local_day(value: Any) -> datetime | None:
         return None
 
 
+def _apply_dotted(root: dict[str, Any], dotted: str, value: Any) -> None:
+    """按点路径写入/删除：``reserve_credits_by_realm.global``；``None`` = 删键。
+
+    删完顺带剪掉变空的父级字典：还原时不该在配置里留一堆空对象。
+    """
+    parts = [part for part in dotted.split(".") if part]
+    if not parts:
+        raise Wb2apiError("空的配置路径")
+    chain: list[tuple[dict[str, Any], str]] = []
+    cursor: dict[str, Any] = root
+    for part in parts[:-1]:
+        nxt = cursor.get(part)
+        if nxt is None:
+            nxt = {}
+            cursor[part] = nxt
+        if not isinstance(nxt, dict):
+            raise Wb2apiError(f"配置路径 {dotted} 的 {part} 不是对象")
+        chain.append((cursor, part))
+        cursor = nxt
+    if value is None:
+        cursor.pop(parts[-1], None)
+        for parent, key in reversed(chain):
+            child = parent.get(key)
+            if isinstance(child, dict) and not child:
+                parent.pop(key, None)
+            else:
+                break
+    else:
+        cursor[parts[-1]] = value
+
+
+def read_dotted(root: Any, dotted: str) -> tuple[bool, Any]:
+    """读点路径：返回 (是否存在, 值)。"""
+    cursor = root
+    for part in [p for p in dotted.split(".") if p]:
+        if not isinstance(cursor, dict) or part not in cursor:
+            return (False, None)
+        cursor = cursor[part]
+    return (True, cursor)
+
+
+def _short_date(value: Any) -> str:
+    parsed = _parse_local_day(value)
+    return parsed.strftime("%m-%d") if parsed else ""
+
+
+def _config_key_allowed(key: str, allowed: set[str]) -> bool:
+    """白名单匹配：精确键，或 ``前缀.*`` 形式。"""
+    for pattern in allowed:
+        if pattern.endswith(".*"):
+            if key.startswith(pattern[:-1]):
+                return True
+        elif key == pattern:
+            return True
+    return False
+
+
 def _default_http_get(url: str, timeout: float, headers: dict[str, str]) -> Any:
     request = urllib.request.Request(url, method="GET", headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         raw = response.read()
+    return json.loads(raw.decode("utf-8"))
+
+
+def _default_http_post(url: str, timeout: float, headers: dict[str, str], body: Any) -> Any:
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else b""
+    merged = dict(headers)
+    merged["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=payload, method="POST", headers=merged)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+    if not raw:
+        return {}
     return json.loads(raw.decode("utf-8"))
 
 
@@ -106,12 +188,14 @@ class Wb2apiPanelClient:
         *,
         tz_offset_hours: int = 8,
         http_get: Callable[[str, float, dict[str, str]], Any] | None = None,
+        http_post: Callable[[str, float, dict[str, str], Any], Any] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._config = config
         self._tz = timezone(timedelta(hours=tz_offset_hours))
         self._http_get = http_get or _default_http_get
+        self._http_post = http_post or _default_http_post
         self._monotonic = monotonic_fn or time.monotonic
         self._now_fn = now_fn
         self._cache: dict[str, _CachedBody] = {}
@@ -141,9 +225,7 @@ class Wb2apiPanelClient:
         try:
             body = self._http_get(url, self._config.timeout_seconds, headers)
         except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise Wb2apiError("面板鉴权失败：WB2API_API_KEY 与面板 api_key 不一致（401）") from exc
-            raise Wb2apiError(f"面板接口 {path} 返回 HTTP {exc.code}") from exc
+            raise self._http_error(path, exc) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise Wb2apiError(f"面板不可达（{path}）：{type(exc).__name__}") from exc
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -152,10 +234,153 @@ class Wb2apiPanelClient:
         self._cache[url] = _CachedBody(at=now, body=body)
         return body
 
+    def _post(self, path: str, body: Any = None) -> Any:
+        """写接口原语：不缓存，成功后整片清掉读缓存（面板状态已变）。"""
+        if not self.enabled:
+            raise Wb2apiError("wb2api 未配置：缺少 WB2API_BASE_URL / WB2API_API_KEY")
+        url = self._config.base_url.rstrip("/") + path
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._config.api_key}",
+            "User-Agent": "xLumi-Notify-Wb2apiOps/1.0",
+        }
+        try:
+            result = self._http_post(url, self._config.timeout_seconds, headers, body)
+        except urllib.error.HTTPError as exc:
+            raise self._http_error(path, exc) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise Wb2apiError(f"面板不可达（{path}）：{type(exc).__name__}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise Wb2apiError(f"面板接口 {path} 返回的不是 JSON") from exc
+        self._cache.clear()
+        return result
+
+    @staticmethod
+    def _http_error(path: str, exc: urllib.error.HTTPError) -> Wb2apiError:
+        detail = ""
+        code = None
+        try:
+            raw = exc.read() or b""
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if isinstance(payload, dict):
+                detail = str(payload.get("error") or payload.get("message") or "")[:200]
+                code = str(payload.get("code") or "") or None
+        except Exception:  # noqa: BLE001 - 错误体解析失败不影响主判定
+            detail = ""
+        if exc.code == 401:
+            return Wb2apiError("面板鉴权失败：WB2API_API_KEY 与面板 api_key 不一致（401）", status=401, code="unauthorized")
+        if exc.code == 409:
+            return Wb2apiError(
+                f"面板繁忙：{detail or '已有全量任务在执行中'}",
+                status=409,
+                code="batch_busy",
+            )
+        suffix = f"（{detail}）" if detail else ""
+        return Wb2apiError(f"面板接口 {path} 返回 HTTP {exc.code}{suffix}", status=exc.code, code=code)
+
     def _now(self) -> datetime:
         if self._now_fn is not None:
             return self._now_fn()
         return datetime.now(self._tz)
+
+    # ------------------------------------------------------------- 写接口原语
+
+    def pause_account(self, uid: str) -> dict[str, Any]:
+        return self._ensure_dict(
+            self._post(f"/panel/api/accounts/{uid}/pause"),
+            "pause_account",
+        )
+
+    def resume_account(self, uid: str) -> dict[str, Any]:
+        return self._ensure_dict(
+            self._post(f"/panel/api/accounts/{uid}/resume"),
+            "resume_account",
+        )
+
+    def checkin_all(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/checkin_all"), "checkin_all")
+
+    def travel_all(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/travel_all"), "travel_all")
+
+    def activity_all(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/activity_all"), "activity_all")
+
+    def keepalive_all(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/keepalive_all"), "keepalive_all")
+
+    def balance_all(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/balance_all"), "balance_all")
+
+    def tasks_scan(self) -> dict[str, Any]:
+        return self._ensure_dict(self._post("/panel/api/tasks/scan_all"), "tasks_scan")
+
+    def tasks_run_queue(self, concurrency: int = 1) -> dict[str, Any]:
+        concurrency = max(1, min(4, int(concurrency)))
+        return self._ensure_dict(
+            self._post("/panel/api/tasks/run_queue", {"concurrency": concurrency}),
+            "tasks_run_queue",
+        )
+
+    def tasks_queue_status(self) -> dict[str, Any]:
+        body = self._get(TASKS_QUEUE_PATH)
+        return body if isinstance(body, dict) else {}
+
+    def fetch_config(self) -> dict[str, Any]:
+        """当前配置原文。返回值含面板 secret（api_key），调用方不得落到日志或工具输出。"""
+        body = self._get(CONFIG_PATH)
+        config = body.get("config") if isinstance(body, dict) else None
+        if not isinstance(config, dict):
+            raise Wb2apiError("面板 config 结构异常")
+        return config
+
+    def raw_overview(self) -> dict[str, Any]:
+        """池总览原文（不含凭证），供 ops 侧自行按更长的到期窗口计算。"""
+        body = self._get(OVERVIEW_PATH)
+        if not isinstance(body, dict):
+            raise Wb2apiError("面板 overview 结构异常")
+        return body
+
+    def read_pool_config(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+        """读 pool 下若干点路径当前值：{key: {present, value}}，用于改动前快照与改动后回读。"""
+        pool = self.fetch_config().get("pool")
+        root = pool if isinstance(pool, dict) else {}
+        out: dict[str, dict[str, Any]] = {}
+        for key in keys:
+            present, value = read_dotted(root, key)
+            out[key] = {"present": present, "value": value}
+        return out
+
+    def patch_pool_config(self, updates: dict[str, Any], *, allowed: set[str]) -> dict[str, Any]:
+        """按点路径改 ``pool`` 下白名单键后整份回写；``None`` 表示删除该键。
+
+        白名单支持 ``account_priority.*`` 这类前缀写法。读到的 api_key 只在这一次请求
+        里存在，不返回、不落盘。
+        """
+        unknown = sorted(key for key in updates if not _config_key_allowed(key, allowed))
+        if unknown:
+            raise Wb2apiError(f"不允许改动的配置键：{', '.join(unknown)}")
+        config = self.fetch_config()
+        pool = config.get("pool")
+        if not isinstance(pool, dict):
+            raise Wb2apiError("面板 config.pool 结构异常")
+        for dotted, value in updates.items():
+            _apply_dotted(pool, dotted, value)
+        result = self._post(CONFIG_PATH, config)
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise Wb2apiError(f"面板拒绝保存配置：{result.get('error') or result}")
+        return {
+            "ok": True,
+            "restart_required": list((result or {}).get("restart_required") or []),
+        }
+
+    @staticmethod
+    def _ensure_dict(body: Any, action: str) -> dict[str, Any]:
+        if isinstance(body, dict):
+            if body.get("ok") is False and body.get("error"):
+                raise Wb2apiError(f"{action} 失败：{body.get('error')}")
+            return body
+        raise Wb2apiError(f"{action} 返回结构异常")
 
     def _today_start(self) -> datetime:
         now = self._now()
@@ -261,7 +486,7 @@ class Wb2apiPanelClient:
         else:
             summary_parts.append(f"无账号低于 {self._config.low_credit_threshold} 分")
 
-        return {
+        view: dict[str, Any] = {
             "as_of": now.isoformat(timespec="seconds"),
             "summary": "；".join(summary_parts) + "。",
             "total_credits": total_credits,
@@ -289,6 +514,8 @@ class Wb2apiPanelClient:
             "accounts": rows[:MAX_ACCOUNT_ROWS],
             "accounts_truncated": max(0, len(rows) - MAX_ACCOUNT_ROWS),
         }
+        view["markdown"] = render_credits_markdown(view)
+        return view
 
     def _ledger(self, since: datetime) -> dict[str, dict[str, float]]:
         """今日积分流水：每号消耗（负向之和）与入账（正向之和）。"""
@@ -376,7 +603,7 @@ class Wb2apiPanelClient:
             summary += f"；最贵模型 {models[0]['model']}（{_format_credits(models[0]['credits'])} 分）"
         summary += "。"
 
-        return {
+        view: dict[str, Any] = {
             "as_of": now.isoformat(timespec="seconds"),
             "window": window_label,
             "summary": summary,
@@ -406,6 +633,8 @@ class Wb2apiPanelClient:
                 else None
             ),
         }
+        view["markdown"] = render_usage_markdown(view)
+        return view
 
     @staticmethod
     def _breakdown(entries: Any, label_key: str) -> list[dict[str, Any]]:
@@ -474,7 +703,7 @@ class Wb2apiPanelClient:
         if failures:
             summary_parts.append(f"最近 100 条记录里 {len(failures)} 条失败")
 
-        return {
+        view: dict[str, Any] = {
             "as_of": self._now().isoformat(timespec="seconds"),
             "summary": "；".join(summary_parts) + "。",
             "success_rate_percent": success_rate,
@@ -508,6 +737,8 @@ class Wb2apiPanelClient:
             "version": overview.get("version"),
             "uptime_seconds": _as_int(overview.get("uptime_sec")),
         }
+        view["markdown"] = render_health_markdown(view)
+        return view
 
     # ---------------------------------------------------------------- router
 
@@ -536,3 +767,163 @@ class Wb2apiPanelClient:
         except Wb2apiError as exc:
             logger.warning("wb2api query failed (%s): %s", normalized, exc)
             return {"error": "wb2api_unavailable", "message": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# 回答排版：数字与结构在代码里定好，模型只负责转述（手机端 ≤3 列、短行）
+# ---------------------------------------------------------------------------
+
+
+def _clip(text: Any, limit: int = 16) -> str:
+    value = str(text or "").strip()
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _join_bits(bits: list[str]) -> str:
+    parts = [bit for bit in bits if bit]
+    return " · ".join(parts)
+
+
+def render_credits_markdown(view: dict[str, Any]) -> str:
+    accounts = [row for row in view.get("accounts") or [] if isinstance(row, dict)]
+    pool = view.get("pool") or {}
+    realms = view.get("credits_by_realm") or {}
+    lines: list[str] = []
+
+    realm_part = "（" + " · ".join(f"{k} {v}" for k, v in sorted(realms.items())) + "）" if realms else ""
+    lines.append(f"**{len(accounts)} 个号 {view.get('total_credits', 0)} 分**" + realm_part)
+    pool_bits = [f"池 {pool.get('healthy', 0)}/{pool.get('total', 0)} 可用"]
+    if pool.get("cooling"):
+        pool_bits.append(f"冷却 {pool['cooling']}")
+    if pool.get("disabled"):
+        pool_bits.append(f"停用 {pool['disabled']}")
+    if pool.get("paused"):
+        pool_bits.append(f"暂停 {pool['paused']}")
+    stale = view.get("balance_stale_minutes")
+    if isinstance(stale, int):
+        pool_bits.append(f"余额 {stale} 分钟前刷新" if stale else "余额刚刷新")
+    lines.append(_join_bits(pool_bits))
+
+    billed = view.get("today_billed_credits")
+    if billed is not None:
+        lines.append(
+            f"今日计费 {_format_credits(float(billed))} 分 / {view.get('today_billed_requests') or 0} 次"
+            f" · 余额流水 -{_format_credits(_as_float(view.get('today_spend')))}"
+            f" / +{_format_credits(_as_float(view.get('today_earn')))}"
+        )
+
+    expiring_rows = [row for row in accounts if _as_int(row.get("expiring_within_days")) > 0]
+    if expiring_rows:
+        expiring_rows.sort(key=lambda row: (-_as_int(row["expiring_within_days"]), row.get("nickname") or ""))
+        lines.append("")
+        lines.append(f"**{view.get('expiry_warn_days', 7)} 天内到期 {view.get('expiring_within_days', 0)} 分**")
+        lines.append("")
+        lines.append("| 账号 | 到期 | 分 |")
+        lines.append("| --- | --- | --- |")
+        for row in expiring_rows[:4]:
+            buckets = [b for b in row.get("expiry_buckets") or [] if isinstance(b, dict)]
+            when = _short_date(buckets[0].get("date")) if buckets else _short_date(row.get("earliest_expiry"))
+            if len(buckets) > 1:
+                when = f"{when} 起"
+            lines.append(f"| {_clip(row.get('nickname'))} | {when or '-'} | {row.get('expiring_within_days')} |")
+        if len(expiring_rows) > 4:
+            rest = sum(_as_int(row.get("expiring_within_days")) for row in expiring_rows[4:])
+            lines.append(f"| 另 {len(expiring_rows) - 4} 个号 | | {rest} |")
+
+    low = [row for row in accounts if row.get("low")]
+    if low:
+        names = "、".join(f"{_clip(row.get('nickname'), 12)} {row.get('credits')}" for row in low[:4])
+        more = f" 等 {len(low)} 个" if len(low) > 4 else ""
+        lines.append("")
+        lines.append(f"低余额（<{view.get('low_credit_threshold', 100)}）：{names}{more}")
+    return "\n".join(lines).strip()
+
+
+def render_usage_markdown(view: dict[str, Any]) -> str:
+    lines: list[str] = []
+    window = view.get("window") or "今日"
+    head = f"**{window} {view.get('requests', 0)} 次 · {_format_credits(_as_float(view.get('credits')))} 分**"
+    errors = _as_int(view.get("errors"))
+    if errors:
+        head += f"，失败 {errors} 次（{_as_float(view.get('error_rate_percent')):.2f}%）"
+    lines.append(head)
+    lines.append(
+        _join_bits(
+            [
+                f"token {_format_tokens(_as_int(view.get('total_tokens')))}",
+                f"缓存命中 {_as_float(view.get('cache_hit_rate_percent')):.1f}%",
+                f"{_as_float(view.get('avg_tokens_per_second')):.1f} tok/s",
+                f"平均 {_as_float(view.get('avg_latency_ms')) / 1000:.1f}s",
+            ]
+        )
+    )
+
+    models = [row for row in view.get("top_models") or [] if isinstance(row, dict) and row.get("credits")]
+    if models:
+        lines.append("")
+        lines.append("| 模型 | 次数 | 分 |")
+        lines.append("| --- | --- | --- |")
+        for row in models[:3]:
+            lines.append(
+                f"| {_clip(row.get('model'), 22)} | {row.get('requests')} | {_format_credits(_as_float(row.get('credits')))} |"
+            )
+
+    accounts = [row for row in view.get("top_accounts") or [] if isinstance(row, dict) and row.get("credits")]
+    if accounts:
+        lines.append("")
+        lines.append("主力账号：" + "、".join(
+            f"{_clip(row.get('name'), 12)} {_format_credits(_as_float(row.get('credits')))} 分" for row in accounts[:3]
+        ))
+
+    peak = view.get("peak_hour") or {}
+    if isinstance(peak, dict) and peak.get("t"):
+        lines.append(_join_bits([f"峰值 {str(peak.get('t'))[-2:]} 点", f"{_format_credits(_as_float(peak.get('credits')))} 分"]))
+    return "\n".join(lines).strip()
+
+
+def render_health_markdown(view: dict[str, Any]) -> str:
+    pool = view.get("pool") or {}
+    lines: list[str] = []
+    head = (
+        f"**成功率 {_as_float(view.get('success_rate_percent')):.1f}%**"
+        f"（{view.get('completed', 0)} 次完成，失败 {view.get('failed', 0)}，在途 {view.get('in_flight', 0)}）"
+    )
+    lines.append(head)
+    bits = [f"池 {pool.get('healthy', 0)}/{pool.get('total', 0)} 可用"]
+    if pool.get("cooling"):
+        bits.append(f"冷却 {pool['cooling']}")
+    if pool.get("disabled"):
+        bits.append(f"停用 {pool['disabled']}")
+    if pool.get("paused"):
+        bits.append(f"暂停 {pool['paused']}")
+    if pool.get("model_locks"):
+        bits.append(f"模型锁 {pool['model_locks']}")
+    if view.get("avg_duration_ms"):
+        bits.append(f"平均 {_as_float(view.get('avg_duration_ms')) / 1000:.1f}s")
+    lines.append(_join_bits(bits))
+
+    proxies = [p for p in view.get("proxies") or [] if isinstance(p, dict)]
+    if proxies:
+        lines.append(
+            "出口："
+            + "、".join(
+                f"{_clip(p.get('name'), 10)} {p.get('status') or '-'}"
+                + (f" {p.get('latency_ms')}ms" if p.get("latency_ms") else "")
+                for p in proxies
+            )
+        )
+
+    failures = [f for f in view.get("recent_failures") or [] if isinstance(f, dict)]
+    if failures:
+        lines.append("")
+        lines.append(f"近期失败 {len(failures)} 条：")
+        for item in failures[:3]:
+            lines.append(
+                f"- {str(item.get('time'))[11:16]} {item.get('status')} "
+                f"{_clip(item.get('outcome'), 18)}（{_clip(item.get('model'), 18)}）"
+            )
+        if len(failures) > 3:
+            lines.append(f"- 其余 {len(failures) - 3} 条见面板")
+    else:
+        lines.append("近期无失败记录")
+    return "\n".join(lines).strip()

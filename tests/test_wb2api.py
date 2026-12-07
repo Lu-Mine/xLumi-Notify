@@ -9,7 +9,7 @@ import urllib.error
 from typing import Any
 
 from xlumi_notify.models import Wb2apiConfig
-from xlumi_notify.wb2api import Wb2apiPanelClient
+from xlumi_notify.wb2api import Wb2apiError, Wb2apiPanelClient
 
 TZ = timezone(timedelta(hours=8))
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=TZ)
@@ -367,6 +367,116 @@ class TestWb2apiQueryRouter(unittest.TestCase):
         client.query(scope="credits")
         overview_calls = [u for u in fake.urls if u.endswith("/panel/api/overview")]
         self.assertEqual(len(overview_calls), 1)
+
+
+class TestWb2apiMarkdown(unittest.TestCase):
+    def test_credits_markdown_is_compact_and_mobile_safe(self) -> None:
+        client, _ = _client()
+        view = client.credits()
+        markdown = view["markdown"]
+        self.assertIn("**3 个号 1050 分**", markdown)
+        self.assertIn("| 账号 | 到期 | 分 |", markdown)
+        self.assertIn("lu-mine", markdown)
+        self.assertIn("低余额（<100）", markdown)
+        for line in markdown.splitlines():
+            self.assertEqual(line, line.rstrip(), "行尾不该有空格")
+            if line.startswith("|"):
+                self.assertLessEqual(line.count("|"), 4, "表格最多 3 列")
+        self.assertFalse(markdown.startswith("\n"))
+        self.assertFalse(markdown.endswith("\n"))
+
+    def test_usage_markdown_reports_totals_and_models(self) -> None:
+        client, _ = _client()
+        markdown = client.usage()["markdown"]
+        self.assertIn("**今日 100 次 · 55.5 分**", markdown)
+        self.assertIn("失败 4 次（4.00%）", markdown)
+        self.assertIn("| 模型 | 次数 | 分 |", markdown)
+        self.assertIn("model-alpha", markdown)
+        self.assertIn("主力账号：second", markdown)
+
+    def test_health_markdown_reports_proxy_state(self) -> None:
+        client, _ = _client()
+        markdown = client.health()["markdown"]
+        self.assertIn("**成功率 99.9%**", markdown)
+        self.assertIn("出口：", markdown)
+        self.assertIn("近期失败 1 条", markdown)
+
+
+class TestWb2apiWritePrimitives(unittest.TestCase):
+    def _client(self, *, post_result: Any = None) -> tuple[Wb2apiPanelClient, list[tuple[str, Any]]]:
+        posted: list[tuple[str, Any]] = []
+        config = {"pool": {"prefer_expiring": False, "reserve_credits": 10}, "api_key": "panel-secret"}
+
+        def http_get(url: str, timeout: float, headers: dict[str, str]) -> Any:
+            return {"ok": True, "config": json.loads(json.dumps(config))}
+
+        def http_post(url: str, timeout: float, headers: dict[str, str], body: Any) -> Any:
+            posted.append((url, body))
+            return post_result if post_result is not None else {"ok": True, "restart_required": []}
+
+        client = Wb2apiPanelClient(
+            Wb2apiConfig(base_url="http://127.0.0.1:8318", api_key="k"),
+            http_get=http_get,
+            http_post=http_post,
+            now_fn=lambda: NOW,
+        )
+        return client, posted
+
+    def test_patch_writes_only_allowlisted_keys_and_never_returns_secret(self) -> None:
+        client, posted = self._client()
+        result = client.patch_pool_config(
+            {"prefer_expiring": True, "account_priority.u-1": 1},
+            allowed={"prefer_expiring", "account_priority.*"},
+        )
+        self.assertTrue(result["ok"])
+        self.assertNotIn("api_key", result)
+        body = posted[0][1]
+        self.assertTrue(body["pool"]["prefer_expiring"])
+        self.assertEqual(body["pool"]["account_priority"], {"u-1": 1})
+        # 面板 secret 原样回写，但不出现在返回给机器人的结果里
+        self.assertEqual(body["api_key"], "panel-secret")
+
+    def test_patch_rejects_keys_outside_allowlist(self) -> None:
+        client, posted = self._client()
+        with self.assertRaises(Wb2apiError):
+            client.patch_pool_config({"reserve_credits": 0}, allowed={"prefer_expiring"})
+        self.assertEqual(posted, [])
+
+    def test_patch_supports_removing_a_key(self) -> None:
+        client, posted = self._client()
+        client.patch_pool_config({"account_priority.u-1": None}, allowed={"account_priority.*"})
+        self.assertNotIn("u-1", posted[0][1]["pool"].get("account_priority") or {})
+
+    def test_batch_busy_maps_to_retryable_error(self) -> None:
+        import io
+        import urllib.error
+
+        def http_post(url: str, timeout: float, headers: dict[str, str], body: Any) -> Any:
+            raise urllib.error.HTTPError(
+                url,
+                409,
+                "Conflict",
+                None,
+                io.BytesIO(b'{"error":"already running"}'),
+            )
+
+        client = Wb2apiPanelClient(
+            Wb2apiConfig(base_url="http://127.0.0.1:8318", api_key="k"),
+            http_get=lambda url, timeout, headers: {},
+            http_post=http_post,
+        )
+        with self.assertRaises(Wb2apiError) as ctx:
+            client.checkin_all()
+        self.assertTrue(ctx.exception.busy)
+        self.assertEqual(ctx.exception.status, 409)
+
+
+class TestWb2apiCreditsLight(unittest.TestCase):
+    def test_account_filter_with_unknown_name_returns_no_rows(self) -> None:
+        client, _ = _client()
+        view = client.credits(account="nobody")
+        self.assertEqual(view["accounts"], [])
+        self.assertEqual(view["total_credits"], 0)
 
 
 if __name__ == "__main__":

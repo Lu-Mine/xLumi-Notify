@@ -17,6 +17,7 @@ from xlumi_notify.bot_chat import (
     DingTalkCloudClient,
     TOOL_STATUS_HINTS,
     compute_bot_callback_signature,
+    compose_rendered_reply,
     ensure_markdown_table_blank_lines,
     is_short_plain_reply,
     needs_wide_card_layout,
@@ -1292,6 +1293,220 @@ class TestWb2apiBotTool(unittest.TestCase):
         tool_messages = [m for m in fake_llm.calls[-1] if m.get("role") == "tool"]
         payload = json.loads(tool_messages[0]["content"])
         self.assertEqual(payload["error"], "wb2api_not_configured")
+
+
+class _StubOps:
+    """Stands in for Wb2apiOps: records calls, replays canned payloads."""
+
+    def __init__(self, raise_error: Exception | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.raise_error = raise_error
+
+    def _record(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"name": name, **kwargs})
+        if self.raise_error is not None:
+            raise self.raise_error
+        return {"confirmation_required": True, "action": name}
+
+    def automation(self, *, confirm: bool = False, steps: list[str] | None = None) -> dict[str, Any]:
+        return self._record("automation", confirm=confirm, steps=steps)
+
+    def automation_status(self) -> dict[str, Any]:
+        return self._record("automation_status")
+
+    def pause_account(self, *, account: str, days: int = 3, confirm: bool = False, reason: str = "") -> dict[str, Any]:
+        return self._record("pause_account", account=account, days=days, confirm=confirm, reason=reason)
+
+    def resume_account(self, *, account: str, confirm: bool = False) -> dict[str, Any]:
+        return self._record("resume_account", account=account, confirm=confirm)
+
+    def list_scheduled(self) -> dict[str, Any]:
+        return self._record("scheduled")
+
+    def burn_expiring(self, *, days: int = 0, confirm: bool = False) -> dict[str, Any]:
+        return self._record("burn_expiring", days=days, confirm=confirm)
+
+    def revert(self, *, confirm: bool = False) -> dict[str, Any]:
+        return self._record("revert", confirm=confirm)
+
+
+class TestWb2apiOpsTool(unittest.TestCase):
+    def test_tool_is_registered_with_action_enum(self) -> None:
+        spec = next(item for item in BOT_TOOL_DEFINITIONS if item["function"]["name"] == "operate_wb2api")
+        self.assertEqual(
+            spec["function"]["parameters"]["properties"]["action"]["enum"],
+            [
+                "automation",
+                "automation_status",
+                "pause_account",
+                "resume_account",
+                "scheduled",
+                "burn_expiring",
+                "revert",
+            ],
+        )
+        self.assertEqual(spec["function"]["parameters"]["required"], ["action"])
+
+    def test_dispatch_passes_action_parameters_and_confirm(self) -> None:
+        stub = _StubOps()
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_ops=stub,  # type: ignore[arg-type]
+        )
+        result = handler._execute_tool(  # noqa: SLF001 - 直接验证分发层
+            "owner1",
+            "operate_wb2api",
+            json.dumps({"action": "pause_account", "account": "lu-mine", "days": 2, "confirm": False, "reason": "出差"}),
+        )
+        self.assertTrue(result["confirmation_required"])
+        self.assertEqual(
+            stub.calls,
+            [{"name": "pause_account", "account": "lu-mine", "days": 2, "confirm": False, "reason": "出差"}],
+        )
+
+    def test_confirm_flag_only_true_when_literally_true(self) -> None:
+        stub = _StubOps()
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_ops=stub,  # type: ignore[arg-type]
+        )
+        handler._execute_tool("owner1", "operate_wb2api", json.dumps({"action": "revert", "confirm": "true"}))  # noqa: SLF001
+        self.assertFalse(stub.calls[-1]["confirm"])
+
+    def test_steps_and_days_defaults(self) -> None:
+        stub = _StubOps()
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_ops=stub,  # type: ignore[arg-type]
+        )
+        handler._execute_tool(  # noqa: SLF001
+            "owner1",
+            "operate_wb2api",
+            json.dumps({"action": "automation", "steps": ["checkin", "balance"], "confirm": True}),
+        )
+        handler._execute_tool("owner1", "operate_wb2api", json.dumps({"action": "burn_expiring"}))  # noqa: SLF001
+        handler._execute_tool("owner1", "operate_wb2api", json.dumps({"action": "pause_account", "account": "x"}))  # noqa: SLF001
+        self.assertEqual(stub.calls[0]["steps"], ["checkin", "balance"])
+        self.assertEqual(stub.calls[1]["days"], 0)
+        self.assertEqual(stub.calls[2]["days"], 3)
+
+    def test_ambiguous_account_surfaces_candidates(self) -> None:
+        from xlumi_notify.wb2api_ops import Wb2apiOpsError
+
+        stub = _StubOps(
+            raise_error=Wb2apiOpsError(
+                "「u」匹配到 2 个账号",
+                candidates=[{"nickname": "a", "uid": "u-1"}, {"nickname": "b", "uid": "u-2"}],
+            )
+        )
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_ops=stub,  # type: ignore[arg-type]
+        )
+        result = handler._execute_tool(  # noqa: SLF001
+            "owner1", "operate_wb2api", json.dumps({"action": "pause_account", "account": "u", "confirm": True})
+        )
+        self.assertEqual(result["error"], "wb2api_ops_rejected")
+        self.assertEqual(len(result["candidates"]), 2)
+
+    def test_tool_without_ops_layer_explains_itself(self) -> None:
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+        )
+        result = handler._execute_tool("owner1", "operate_wb2api", json.dumps({"action": "scheduled"}))  # noqa: SLF001
+        self.assertEqual(result["error"], "wb2api_ops_unavailable")
+
+
+class TestReplyMarkdownCompaction(unittest.TestCase):
+    def test_blank_runs_and_trailing_spaces_are_collapsed(self) -> None:
+        text = (
+            "第一段结论   \n"
+            "\n"
+            "\n"
+            "\n"
+            "第二段\n"
+            "\n"
+            "\n"
+            "| 项 | 值 |\n"
+            "| --- | --- |\n"
+            "| a | 1 |\n"
+            "\n"
+            "\n"
+        )
+        out = normalize_chat_markdown(text)
+        self.assertEqual(out, "第一段结论\n\n第二段\n\n| 项 | 值 |\n| --- | --- |\n| a | 1 |")
+
+    def test_headings_become_bold_and_fences_are_preserved(self) -> None:
+        text = "# 标题\n\n```python\nprint(1)\n```\n\n\n尾句"
+        out = normalize_chat_markdown(text)
+        self.assertIn("**标题**", out)
+        self.assertIn("```python\nprint(1)\n```", out)
+        self.assertNotIn("\n\n\n", out)
+
+
+class TestRenderedReplyComposition(unittest.TestCase):
+    CANON = "**3 个号 677 分优先烧**（12-16 03:00 还原）\n\n| 项 | 现在 | 改为 |\n| --- | --- | --- |\n| reserve | 300 | 10 |"
+
+    def test_model_rewrite_is_replaced_by_canonical_block(self) -> None:
+        model = "先说结论：三个号 677 分将在 12-13 到期。\n\n| 账号 | 分 |\n| --- | --- |\n| a | 210 |\n\n要不要我现在就开调度？"
+        out = compose_rendered_reply(self.CANON, model)
+        self.assertTrue(out.startswith(self.CANON))
+        self.assertEqual(out.split("\n\n")[-1], "要不要我现在就开调度？")
+        self.assertNotIn("先说结论", out)
+
+    def test_model_quoting_the_block_is_kept_as_is(self) -> None:
+        model = f"{self.CANON}\n\n需要我继续盯到 12-13 吗？"
+        out = compose_rendered_reply(self.CANON, model)
+        self.assertEqual(out, model)
+
+    def test_no_suggestion_leaves_only_the_canonical_block(self) -> None:
+        out = compose_rendered_reply(self.CANON, "积分情况如上，共 677 分要过期。")
+        self.assertEqual(out, self.CANON)
+
+    def test_empty_canonical_falls_back_to_model_text(self) -> None:
+        self.assertEqual(compose_rendered_reply("", "普通回答"), "普通回答")
+
+
+class TestRenderedReplyThroughTurn(unittest.TestCase):
+    def test_wb2api_tool_markdown_wins_over_model_rewrite(self) -> None:
+        canon = "**12 个号 5604 分**（cn 3697 · global 1907）"
+        stub = _StubWb2api({"summary": "12 个号共 5604 分", "markdown": canon})
+        fake_llm = _FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_c1",
+                                        "type": "function",
+                                        "function": {"name": "get_wb2api_status", "arguments": json.dumps({"scope": "credits"})},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "12 家全部可用，共 5604 分。要不要看用量？"}}]},
+            ]
+        )
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_client=stub,  # type: ignore[arg-type]
+            llm_client=fake_llm,
+        )
+        reply = handler.generate_reply("owner1", "wb2api 积分")
+        self.assertTrue(reply.startswith(canon))
+        self.assertIn("要不要看用量？", reply)
+        self.assertNotIn("12 家全部可用", reply)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,8 @@ from .clock import Clock, SystemClock, format_display_time
 from .dingtalk import DEFAULT_ICON_BASE_URL, ICON_ASSET_VERSION, DingTalkTokenManager
 from .models import AppConfig, DingTalkConfig
 from .ops_probes import OpsProbeService
-from .wb2api import Wb2apiPanelClient
+from .wb2api import Wb2apiError, Wb2apiPanelClient
+from .wb2api_ops import Wb2apiOps, Wb2apiOpsError
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ TOOL_STATUS_HINTS: dict[str, str] = {
     "read_service_logs": "正在拉取服务日志…",
     "get_repo_activity": "正在查询 GitHub 动态…",
     "get_wb2api_status": "正在查询 wb2api 积分与用量…",
+    "operate_wb2api": "正在操作 wb2api 面板…",
     "restart_runtime_service": "正在执行受控重启…",
     "rerun_failed_workflow": "正在处理 CI 重跑…",
 }
@@ -91,12 +93,15 @@ BOT_SYSTEM_PROMPT = (
     "- 收到“改项目状态”指令时，先核查该项目最新现实状态与未完成待办（list_todos）；若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理；\n"
     "- 查阅知识库优先用 search_wiki_docs 按关键词全库检索，再用 read_wiki_doc 读正文；新建运维记录/复盘文档用 create_wiki_doc，向指定文档末尾追加内容用 append_wiki_doc；禁止直接覆盖已有文档正文或删除节点，若主人提出覆盖或删除，只能说明影响并提示先在对话中确认；\n"
     "- 回答 WorkBuddy2API／wb2api（api.xlumi.cn 网关面板）的积分余额、到期批次、今日消耗、用量与成功率时，先调 get_wb2api_status 取面板真实数据（scope=credits/usage/health）；积分、token、百分比、耗时一律照抄工具返回值与 summary，禁止凭印象估算或自行外推；工具返回 error 时如实区分「未配置」与「面板不可达」；该工具只读，不要提议由你直接改面板的账号权重、配置或签到，需要动面板时只说明该去哪改；\n"
+    "- 工具返回 markdown 字段时（wb2api 查询与操作结果都是），正文就是那段 markdown：原样输出，不要前置、不要改写、不要另写总结或另做表格，你的数字只能来自它；你只可以在其后追加最多一句「要不要 / 需要的话」类下一步建议。\n"
+    "- 操作面板（跑自动化、暂停/恢复某账号、快过期积分调度、还原）只能走 operate_wb2api：未获明确指令时一律 confirm=false 只做预检，并把「将改哪个号/哪些阈值、什么时候还原」讲清楚；主人明确说了「跑/暂停/按这个来」才传 confirm=true；执行后按回执说明结果与如何回滚，不追加下一轮写动作；\n"
     "- 执行 restart_runtime_service 或 rerun_failed_workflow 前，必须先说明目标与影响；仅当主人明确下达执行指令或二次确认后，才传 confirm=true 真正执行（未确认前先不传 confirm=true 做预检）；重启后根据工具自动回查的结果汇报服务是否恢复；\n"
     "- 新建具体项目的钉钉待办时标题带上对应项目前缀（例如 [ETScaper] ...）；必须先调用工具获取真实数据，禁止编造状态、日志或文档内容。\n"
     "排版与移动端适配规则：\n"
     "- 结论先行：首行直接用 1-2 句正常正文（关键结论可加粗）说清结果，不要用引用块（`>`）放开头结论（引用块灰字反而削弱主次，仅用于补充备注或原话摘录）；\n"
     "- 禁止使用 `#` / `##` / `###` 大号标题（手机端字号过大且拉长篇幅），改用加粗短标题（如 `**根因**`、`**修复步骤**`）分隔小节；\n"
     "- 紧凑表格：多条对照信息用标准 Markdown 表格（表格前空一行），控制在 2-3 列且单元格简短，避免手机端反复折行；字段多时改用 `- **项**：值` 精简列表；\n"
+    "- 篇幅与去重：单条回答正文控制在 12 行以内，同一组数字只写一次（不要段落说一遍、表格再列一遍）；不要用「补充两点」「另外还要说」这类追加段复述已经讲过的内容；拿不到的信息直接说没有，不列举可能性；\n"
     "- 代码与标签：命令/配置/日志只贴最关键片段并使用带语言标识的代码块（如 ```bash），禁止输出任何原始 HTML 标签（如 `<br>`、`<font>`）。"
 )
 
@@ -497,6 +502,56 @@ BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "account": {
                         "type": "string",
                         "description": "可选，scope=credits 时按昵称片段或 uid 前缀只看一个账号",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "operate_wb2api",
+            "description": "对 WorkBuddy2API（wb2api）面板做受控操作：跑一遍日常自动化（签到→旅行→活跃→保活→成长任务→余额刷新）、按号暂停或恢复参与选号、为快过期积分调度路由与阈值并在到期后自动还原、查看或还原本服务挂着的调度。写动作必须先 confirm=false 预检并说明将改什么，主人明确下令后才 confirm=true。",
+            "parameters": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "automation",
+                            "automation_status",
+                            "pause_account",
+                            "resume_account",
+                            "scheduled",
+                            "burn_expiring",
+                            "revert",
+                        ],
+                        "description": "automation=跑一遍日常自动化；automation_status=看进度；pause_account/resume_account=按号暂停或恢复；scheduled=当前挂着哪些调度；burn_expiring=快过期积分调度；revert=还原本服务改过的配置与暂停",
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "pause_account / resume_account 的目标：昵称片段或 uid 前缀，必须唯一命中",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "pause_account 暂停天数（0=不限期，默认 3）；burn_expiring 的到期窗口天数（默认 7）",
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["checkin", "travel", "activity", "keepalive", "growth", "balance"],
+                        },
+                        "description": "automation 只跑指定步骤；省略=按默认顺序全跑",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "可选，暂停原因记录",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "只有主人明确下达执行指令后才传 true；否则传 false 只做预检",
                     },
                 },
             },
@@ -1835,6 +1890,37 @@ def ensure_markdown_table_blank_lines(text: str) -> str:
     return "\n".join(out)
 
 
+def _compact_markdown(text: str) -> str:
+    """Trim trailing spaces, collapse runs of blank lines, drop leading/trailing blanks.
+
+    Keeps one blank line between blocks (DingTalk needs it before tables and lists), so a
+    model that pads 3-4 empty lines between sections no longer wastes half the card.
+    """
+    if not text:
+        return text
+    out: list[str] = []
+    blank_run = 0
+    in_fence = False
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip()
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+        if not in_fence and not line.strip():
+            blank_run += 1
+            if blank_run > 1:
+                continue
+            out.append("")
+            continue
+        blank_run = 0
+        out.append(line)
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out)
+
+
 def normalize_chat_markdown(text: str) -> str:
     """Normalize Markdown for DingTalk mobile & desktop readability (compact headings + valid tables)."""
     if not text:
@@ -1865,7 +1951,7 @@ def normalize_chat_markdown(text: str) -> str:
                     out.append(f"**{heading_body}**")
                 continue
         out.append(line)
-    return ensure_markdown_table_blank_lines("\n".join(out))
+    return _compact_markdown(ensure_markdown_table_blank_lines("\n".join(out)))
 
 
 def sanitize_streaming_markdown(text: str) -> str:
@@ -1999,6 +2085,42 @@ def needs_wide_card_layout(text: str) -> bool:
         if _line_visual_width(s) >= 64:
             return True
     return False
+
+
+_SUGGESTION_RE = re.compile(r"(要我|要不要|需要|可以|建议|需要的话|可以的话|说一声|你定)")
+
+
+def _extract_trailing_suggestion(reply: str, canonical: str) -> str:
+    """从模型回答里只捞最后一段里那句「下一步」建议，丢掉它自己重排的正文。"""
+    paragraphs = [part.strip() for part in reply.split("\n\n") if part.strip()]
+    if not paragraphs:
+        return ""
+    last = paragraphs[-1]
+    if not last or len(last) > 220 or "|" in last or last in canonical:
+        return ""
+    sentences = [part.strip() for part in re.split(r"(?<=[。！？?!])", last) if part.strip()]
+    picks = [part for part in sentences if _SUGGESTION_RE.search(part)]
+    if not picks:
+        return ""
+    candidate = picks[-1]
+    return candidate if len(candidate) <= 160 else ""
+
+
+def compose_rendered_reply(canonical: str, model_reply: str) -> str:
+    """工具给了定稿 markdown 时，正文用它；模型只保留一句可选建议。
+
+    模型经常把同一批数字重新排版一遍（顺序变、多一句总结），手机上看起来又长又乱。
+    这里以确定性排版为准：模型没原样引用就把它的正文丢掉，只留最后一句「要不要/需要」。
+    """
+    canonical = (canonical or "").strip()
+    if not canonical:
+        return model_reply
+    model_reply = (model_reply or "").strip()
+    first_line = canonical.splitlines()[0].strip()
+    if first_line and first_line in model_reply and "|" in model_reply:
+        return model_reply
+    suggestion = _extract_trailing_suggestion(model_reply, canonical)
+    return f"{canonical}\n\n{suggestion}" if suggestion else canonical
 
 
 def _summarize_reply(text: str, *, default: str = "Lumi 回复", max_len: int = 60) -> str:
@@ -2603,6 +2725,7 @@ class BotChatHandler:
         cloud_client: DingTalkCloudClient | None = None,
         ops_probes: OpsProbeService | None = None,
         wb2api_client: Wb2apiPanelClient | None = None,
+        wb2api_ops: Wb2apiOps | None = None,
         llm_client: OpenAIChatClient | None = None,
         reply_fn: Callable[[str, str], tuple[int, str]] | None = None,
         max_history_messages: int = 20,
@@ -2623,6 +2746,7 @@ class BotChatHandler:
             config.wb2api,
             tz_offset_hours=config.display_tz_offset_hours,
         )
+        self._wb2api_ops = wb2api_ops
         self._llm = llm_client or OpenAIChatClient(
             base_url=config.llm_base_url,
             api_key=config.llm_api_key,
@@ -2670,6 +2794,53 @@ class BotChatHandler:
     def _clear_history(self, user_id: str) -> None:
         with self._lock:
             self._sessions.pop(user_id, None)
+
+    def _run_wb2api_op(self, args: dict[str, Any]) -> dict[str, Any]:
+        """wb2api 写操作入口：未确认只做预检，账号歧义回候选而不是猜。"""
+        if self._wb2api_ops is None:
+            return {
+                "error": "wb2api_ops_unavailable",
+                "message": "当前进程没有挂 wb2api 操作层（只有 serve 下的 worker 才带调度表）。",
+            }
+        action = str(args.get("action") or "").strip().lower()
+        confirm = args.get("confirm") is True
+        raw_days = args.get("days")
+        days = int(raw_days) if raw_days is not None and str(raw_days).strip() != "" else None
+        account = str(args.get("account") or "").strip()
+        reason = str(args.get("reason") or "").strip()
+        raw_steps = args.get("steps")
+        steps = [str(item).strip() for item in raw_steps if str(item).strip()] if isinstance(raw_steps, list) else None
+        try:
+            if action == "automation":
+                return self._wb2api_ops.automation(confirm=confirm, steps=steps)
+            if action == "automation_status":
+                return self._wb2api_ops.automation_status()
+            if action == "pause_account":
+                return self._wb2api_ops.pause_account(
+                    account=account,
+                    days=3 if days is None else days,
+                    confirm=confirm,
+                    reason=reason,
+                )
+            if action == "resume_account":
+                return self._wb2api_ops.resume_account(account=account, confirm=confirm)
+            if action == "scheduled":
+                return self._wb2api_ops.list_scheduled()
+            if action == "burn_expiring":
+                return self._wb2api_ops.burn_expiring(
+                    days=0 if days is None else days,
+                    confirm=confirm,
+                )
+            if action == "revert":
+                return self._wb2api_ops.revert(confirm=confirm)
+            return {"error": f"unknown_action: {action}"}
+        except Wb2apiOpsError as exc:
+            payload: dict[str, Any] = {"error": "wb2api_ops_rejected", "message": str(exc)}
+            if exc.candidates:
+                payload["candidates"] = exc.candidates
+            return payload
+        except Wb2apiError as exc:
+            return {"error": "wb2api_unavailable", "message": str(exc), "panel_status": exc.status}
 
     def _execute_tool(self, user_id: str, name: str, raw_args: str) -> dict[str, Any]:
         try:
@@ -2775,6 +2946,8 @@ class BotChatHandler:
                     hours = max(1, min(1440, int(raw_hours)))
                 account = str(args.get("account") or "").strip() or None
                 return self._wb2api.query(scope=scope, hours=hours, account=account)
+            if name == "operate_wb2api":
+                return self._run_wb2api_op(args)
             if name == "inspect_runtime_status":
                 pid = str(args.get("project_id") or "").strip() or None
                 include_host = bool(args.get("include_host", True))
@@ -2880,6 +3053,7 @@ class BotChatHandler:
 
         on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
+        rendered_markdown = ""
         for _ in range(MAX_TOOL_ROUNDS):
             try:
                 resp = self._call_llm(messages, stream=(card is not None), on_text_delta=on_delta)
@@ -2919,6 +3093,10 @@ class BotChatHandler:
                 result = self._execute_tool(user_id, fn_name, fn_args)
                 if card is not None:
                     card.record_tool_action(fn_name, result)
+                if isinstance(result, dict):
+                    markdown = result.get("markdown")
+                    if isinstance(markdown, str) and markdown.strip():
+                        rendered_markdown = markdown
                 messages.append(
                     {
                         "role": "tool",
@@ -2930,6 +3108,9 @@ class BotChatHandler:
                 card.set_status("正在整理回复…")
         else:
             reply_text = "工具调用轮次过多，请把问题拆分后再试。"
+
+        if rendered_markdown:
+            reply_text = compose_rendered_reply(rendered_markdown, reply_text)
 
         new_history = [*history, {"role": "user", "content": cleaned}, {"role": "assistant", "content": reply_text}]
         self._save_history(user_id, new_history)
