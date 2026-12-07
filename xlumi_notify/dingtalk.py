@@ -714,6 +714,39 @@ def _style_app(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     )
 
 
+def _style_magpie(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """网关用量聚合：只报失败率结论，细节落在摘要与「主要来源」里。"""
+    is_recovery = event.event_type.endswith("recovered") or event.severity == "recovery"
+    errors = _meta_int(event.meta, "errors") or 0
+    canceled = _meta_int(event.meta, "canceled") or 0
+    effective = _meta_int(event.meta, "effective_calls") or 0
+    rate = event.meta.get("error_rate")
+    rate_text = f"{float(rate) * 100:.1f}%" if isinstance(rate, (int, float)) and not isinstance(rate, bool) else "-"
+    threshold = event.meta.get("threshold")
+    threshold_text = (
+        f"{float(threshold) * 100:.1f}%"
+        if isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+        else "-"
+    )
+    label = "网关恢复" if is_recovery else "网关降级"
+    return CardLayout(
+        header_color="green" if is_recovery else "orange",
+        type_icon_key="status-recover" if is_recovery else "status-warn",
+        label=label,
+        header_title=_with_suffix(label, "magpie"),
+        headline=_escape_md_inline(event.summary),
+        source_label="网关",
+        grid_items=(
+            ("cat-info", "失败", f"{errors} 次 / {rate_text}"),
+            ("cat-layers", "窗口调用", f"{effective} 次"),
+            ("cat-clock", "窗口", _meta_str(event.meta, "window")),
+            ("cat-branch", "主要来源", _meta_str(event.meta, "top_sources")),
+        ),
+        detail_item=("cat-source", "取消与阈值", f"取消 {canceled} 次已排除 · 阈值 {threshold_text}"),
+        buttons=_standard_buttons(event),
+    )
+
+
 def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     """Fallback for unregistered event types: readable severity layout, never the raw type string."""
     header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
@@ -760,6 +793,9 @@ TYPE_STYLES: dict[str, TypeStyle] = {
     "review.pending": TypeStyle("审核", _style_review),
     "app": TypeStyle("应用", _style_app),
     "app.notice": TypeStyle("应用", _style_app),
+    "magpie": TypeStyle("网关", _style_magpie),
+    "magpie.degraded": TypeStyle("网关", _style_magpie),
+    "magpie.recovered": TypeStyle("网关", _style_magpie),
 }
 
 

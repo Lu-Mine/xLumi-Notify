@@ -129,6 +129,14 @@
       "action_url": "https://xlumi.cn"
     }
   ],
+  "magpie": {
+    "base_url": "http://127.0.0.1:8000",
+    "period": "30d",
+    "poll_seconds": 300,
+    "error_rate_threshold": 0.05,
+    "min_errors": 20,
+    "action_url": ""
+  },
   "projects": [
     {
       "project_id": "xlumi",

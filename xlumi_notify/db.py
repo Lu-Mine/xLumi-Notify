@@ -100,6 +100,12 @@ CREATE TABLE IF NOT EXISTS card_states (
     expanded INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS internal_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -460,6 +466,25 @@ class NotifyStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
             return dict(row) if row is not None else None
+
+    def get_state(self, key: str) -> str | None:
+        """Read a small piece of long-lived internal state (poll baselines, incident flags)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM internal_state WHERE key = ?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row is not None else None
+
+    def set_state(self, key: str, value: str, now: datetime) -> None:
+        stamp = format_iso_datetime(now)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO internal_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, stamp),
+            )
 
     def list_monitors(self) -> list[dict[str, Any]]:
         with self._lock:

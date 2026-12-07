@@ -110,6 +110,23 @@ class DingTalkConfig:
 
 
 @dataclass(frozen=True)
+class MagpieConfig:
+    """Gateway usage aggregation: poll /v1/magpie/usage and alert on sustained failure."""
+
+    base_url: str = ""
+    token: str = ""
+    period: str = "30d"
+    poll_seconds: float = 300.0
+    error_rate_threshold: float = 0.05
+    min_errors: int = 20
+    action_url: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.token and self.base_url)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8787
@@ -125,6 +142,7 @@ class AppConfig:
     sources: dict[str, SourceConfig] = field(default_factory=dict)
     monitors: tuple[MonitorConfig, ...] = ()
     dingtalk: DingTalkConfig = field(default_factory=DingTalkConfig)
+    magpie: MagpieConfig = field(default_factory=MagpieConfig)
     admin_token: str | None = None
     llm_base_url: str = ""
     llm_api_key: str = ""

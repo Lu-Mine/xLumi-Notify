@@ -31,6 +31,7 @@ from .events import (
     parse_unified_event,
 )
 from .github import parse_github_webhook, verify_github_signature
+from .magpie import poll_magpie_usage
 from .models import AppConfig, IngestResult, NormalizedEvent
 from .monitor import evaluate_monitors, process_monitor_event
 from .ops_probes import OpsProbeService
@@ -145,12 +146,16 @@ class NotifyEngine:
 
     def _run_loop(self) -> None:
         next_monitor_check = 0.0
+        next_magpie_check = self.clock.monotonic() + self.config.magpie.poll_seconds
         while not self._stop_event.is_set():
             try:
                 mono = self.clock.monotonic()
                 if mono >= next_monitor_check:
                     self.run_monitor_check()
                     next_monitor_check = mono + self.config.monitor_check_seconds
+                if self.config.magpie.enabled and mono >= next_magpie_check:
+                    self.run_magpie_check()
+                    next_magpie_check = mono + self.config.magpie.poll_seconds
                 self.drain_due_deliveries(max_batch=20)
             except Exception:
                 logger.exception("Unhandled error in background worker tick")
@@ -335,6 +340,13 @@ class NotifyEngine:
         if any(r.status == "enqueued" for r in results):
             self.wake_worker()
         return results
+
+    def run_magpie_check(self) -> IngestResult | None:
+        """Poll gateway usage; only a verdict change produces an event."""
+        event = poll_magpie_usage(self.store, self.config.magpie, self.clock)
+        if event is None:
+            return None
+        return self.ingest_normalized_event(event)
 
     def process_one_delivery(self) -> str | None:
         """Attempt to send the next due delivery. Returns resulting status or None if queue empty."""

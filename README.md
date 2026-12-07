@@ -35,6 +35,11 @@
    - [scripts/check-tls-expiry.py](scripts/check-tls-expiry.py) 每日检查白名单域名证书，剩余 ≤14 天推 `service.cert_expiring`。
    - 业务仓库接入同一组变量（`XLUMI_NOTIFY_TOKEN` + `XLUMI_NOTIFY_URL`，缺 token 静默跳过）：ETScaper 报 `task.finished`/`task.failed`（出锁投递），Polumix 报 `review.pending`，xLumi 报 `app.notice`（只发摘要，不含留言正文与联系方式）。
 
+8. **Magpie 网关失败聚合**
+   - [xlumi_notify/magpie.py](xlumi_notify/magpie.py) 每 `poll_seconds`（默认 300s）读一次 `/v1/magpie/usage` 的滚动累计量，与上一轮相减得到本窗口增量：取消（`canceled`，典型是 499 主动打断）不计入失败率，增量为负说明滚动窗口滑走旧数据，只重设基线不判定。
+   - 失败数 ≥ `min_errors`（默认 20）且失败率 ≥ `error_rate_threshold`（默认 5%）才出一次 `magpie.degraded`（橙卡：失败 / 窗口调用 / 窗口 / 主要来源），持续降级不重复报；回到阈值以下出一次 `magpie.recovered`。
+   - 基线与事故标记存在 SQLite `internal_state`，重启不丢窗口；网关侧只要一个能读用量的 caller key（`MAGPIE_USAGE_TOKEN`），没配就整个采集器不启动。
+
 ## 本地快速启动（无需真实密钥）
 
 环境要求：Python 3.10+（无额外依赖）。

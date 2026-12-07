@@ -15,6 +15,7 @@ from .models import (
     DockerContainerConfig,
     GitHubRepoRule,
     MONITOR_KINDS,
+    MagpieConfig,
     MonitorConfig,
     ProjectRuntimeConfig,
     SourceConfig,
@@ -457,6 +458,38 @@ def load_config(
 
     admin_token = _env_str("ADMIN_TOKEN") or ("dev-admin-token" if dev_enabled else None)
 
+    raw_magpie = raw.get("magpie") if isinstance(raw.get("magpie"), dict) else {}
+    magpie_url = str(
+        raw_magpie.get("base_url") or _env_str("MAGPIE_USAGE_URL", "http://127.0.0.1:8000")
+    ).strip().rstrip("/")
+    if magpie_url and not (magpie_url.startswith("http://") or magpie_url.startswith("https://")):
+        raise ConfigError(f"Invalid magpie base_url: {magpie_url!r}")
+    magpie_action_url = str(raw_magpie.get("action_url") or _env_str("MAGPIE_ACTION_URL")).strip() or None
+    if magpie_action_url and not (
+        magpie_action_url.startswith("http://") or magpie_action_url.startswith("https://")
+    ):
+        raise ConfigError(f"Invalid magpie action_url: {magpie_action_url!r}")
+    magpie_poll = float(raw_magpie.get("poll_seconds") or _env_float("MAGPIE_POLL_SECONDS", 300.0))
+    magpie_threshold = float(
+        raw_magpie.get("error_rate_threshold") or _env_float("MAGPIE_ERROR_RATE_THRESHOLD", 0.05)
+    )
+    magpie_min_errors = int(raw_magpie.get("min_errors") or _env_int("MAGPIE_MIN_ERRORS", 20))
+    if magpie_poll <= 0:
+        raise ConfigError(f"Invalid magpie poll_seconds: {magpie_poll}")
+    if not 0 < magpie_threshold <= 1:
+        raise ConfigError(f"Invalid magpie error_rate_threshold: {magpie_threshold}")
+    if magpie_min_errors <= 0:
+        raise ConfigError(f"Invalid magpie min_errors: {magpie_min_errors}")
+    magpie = MagpieConfig(
+        base_url=magpie_url,
+        token=_env_str("MAGPIE_USAGE_TOKEN"),
+        period=str(raw_magpie.get("period") or _env_str("MAGPIE_USAGE_PERIOD", "30d")).strip(),
+        poll_seconds=magpie_poll,
+        error_rate_threshold=magpie_threshold,
+        min_errors=magpie_min_errors,
+        action_url=magpie_action_url,
+    )
+
     return AppConfig(
         host=_env_str("XLUMI_NOTIFY_HOST", "127.0.0.1"),
         port=_env_int("XLUMI_NOTIFY_PORT", 8787),
@@ -472,6 +505,7 @@ def load_config(
         sources=sources,
         monitors=tuple(monitors),
         dingtalk=dingtalk,
+        magpie=magpie,
         admin_token=admin_token,
         llm_base_url=_env_str("LLM_BASE_URL").rstrip("/"),
         llm_api_key=_env_str("LLM_API_KEY"),
