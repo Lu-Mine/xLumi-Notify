@@ -76,6 +76,7 @@ class TestDingTalkCloudClient(unittest.TestCase):
             oto_user_ids=("owner1",),
             projects_base_id="base123",
             projects_sheet_id="sheet456",
+            wiki_root_node_id="wikiRoot0",
             operator_union_id=operator_union_id,
         )
         client = DingTalkCloudClient(
@@ -219,6 +220,60 @@ class TestDingTalkCloudClient(unittest.TestCase):
         self.assertIn("/tasks/t3/executorStatus", calls[2]["url"])
         self.assertIn("/tasks/t3?operatorId=union-fixed", calls[3]["url"])
         self.assertEqual(calls[3]["body"], {"done": True})
+
+    def test_wiki_list_and_read_doc(self) -> None:
+        client, calls, _ = self._make_client(
+            [
+                # root folders
+                (
+                    200,
+                    {
+                        "nodes": [
+                            {"nodeId": "f-orrery", "name": "Orrery", "type": "FOLDER", "hasChildren": True},
+                            {"nodeId": "f-ets", "name": "ETScaper", "type": "FOLDER", "hasChildren": True},
+                        ]
+                    },
+                ),
+                # docs inside Orrery
+                (
+                    200,
+                    {
+                        "nodes": [
+                            {"nodeId": "doc-oidc", "name": "排障复盘-OIDC", "type": "FILE", "hasChildren": False},
+                        ]
+                    },
+                ),
+                # doc blocks
+                (
+                    200,
+                    {
+                        "success": True,
+                        "result": {
+                            "data": [
+                                {"blockType": "heading", "heading": {"level": "heading-1", "text": "OIDC 排障"}},
+                                {"blockType": "unorderedList", "unorderedList": {"text": "clientSecret 用 SHA-256 哈希"}},
+                                {"blockType": "orderedList", "orderedList": {"text": "更新后重启 hbd.service"}},
+                            ]
+                        },
+                    },
+                ),
+            ],
+            operator_union_id="union-fixed",
+        )
+
+        listed = client.list_wiki_docs("owner1", project_name="orrery")
+        self.assertEqual(listed["folder_id"], "f-orrery")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["nodes"][0]["node_id"], "doc-oidc")
+        self.assertIn("parentNodeId=wikiRoot0", calls[0]["url"])
+        self.assertIn("parentNodeId=f-orrery", calls[1]["url"])
+
+        doc = client.read_wiki_doc("owner1", node_id="doc-oidc")
+        self.assertEqual(doc["total_blocks"], 3)
+        self.assertFalse(doc["truncated"])
+        self.assertIn("# OIDC 排障", doc["content"])
+        self.assertIn("- clientSecret 用 SHA-256 哈希", doc["content"])
+        self.assertIn("1. 更新后重启 hbd.service", doc["content"])
 
 
 class TestBotChat(unittest.TestCase):

@@ -35,9 +35,10 @@ BOT_SYSTEM_PROMPT = (
     "回答要直接、简洁、用简体中文，不写客套话和免责声明。"
     "涉及服务健康、备份、ETScaper 心跳或近期部署时，调用 get_notify_status；"
     "涉及项目清单、状态或进度时，调用钉钉 AI 表格工具（list_projects / update_project_progress / create_or_update_project）；"
+    "涉及项目设计规范、架构方案、历史排障复盘或运维手册时，调用钉钉知识库只读工具（list_wiki_docs / read_wiki_doc）查阅「项目文档」知识库；"
     "涉及待办任务时，调用钉钉待办工具（list_todos / create_todo / complete_todo），"
     "为具体项目新建待办时标题带上对应的项目前缀（例如 [ETScaper] ...）。"
-    "必须先调用工具获取真实数据，禁止编造状态；写操作完成后简述结果。"
+    "必须先调用工具获取真实数据，禁止编造状态或文档内容；写操作完成后简述结果。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -196,6 +197,47 @@ BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "is_done": {
                         "type": "boolean",
                         "description": "true 标记完成（默认），false 取消完成",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_wiki_docs",
+            "description": "只读列出钉钉知识库「项目文档」中的项目目录或指定项目/文件夹下的文档列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name": {
+                        "type": "string",
+                        "description": "可选，项目或目录名称（如 Orrery、ETScaper、Polumix、基础设施与网关），自动进入对应目录列出文档",
+                    },
+                    "folder_id": {
+                        "type": "string",
+                        "description": "可选，指定子目录 node_id（来自上次 list_wiki_docs 返回）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_wiki_doc",
+            "description": "只读获取钉钉知识库中指定 node_id 文档的正文内容（用于查阅设计规范、架构方案、排障复盘、运维手册）。",
+            "parameters": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "文档节点 node_id（来自 list_wiki_docs）",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "最多返回字符数（默认 4000，上限 12000）",
                     },
                 },
             },
@@ -748,6 +790,144 @@ class DingTalkCloudClient:
             "result": bool(resp.get("result", True)),
         }
 
+    def _list_wiki_children(self, union_id: str, parent_node_id: str) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = []
+        next_token: str | None = None
+        for _ in range(4):
+            query: dict[str, str] = {
+                "parentNodeId": parent_node_id,
+                "maxResults": "50",
+                "operatorId": union_id,
+            }
+            if next_token:
+                query["nextToken"] = next_token
+            resp = self._openapi_request("GET", "/v2.0/wiki/nodes", query=query)
+            raw_nodes = resp.get("nodes") if isinstance(resp.get("nodes"), list) else []
+            for item in raw_nodes:
+                if not isinstance(item, dict):
+                    continue
+                nodes.append(
+                    {
+                        "node_id": str(item.get("nodeId") or ""),
+                        "name": str(item.get("name") or ""),
+                        "type": str(item.get("type") or ""),
+                        "has_children": bool(item.get("hasChildren", False)),
+                        "url": str(item.get("url") or ""),
+                        "modified_time": str(item.get("modifiedTime") or ""),
+                    }
+                )
+            token_val = resp.get("nextToken")
+            if not token_val:
+                break
+            next_token = str(token_val)
+        return nodes
+
+    def list_wiki_docs(
+        self,
+        staff_id: str | None,
+        *,
+        project_name: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        root_id = self._config.wiki_root_node_id.strip()
+        if not root_id and not (folder_id and folder_id.strip()):
+            raise ValueError("DINGTALK_WIKI_ROOT_NODE_ID is not configured")
+        union_id = self.resolve_union_id(staff_id)
+
+        if folder_id and folder_id.strip():
+            children = self._list_wiki_children(union_id, folder_id.strip())
+            return {"folder_id": folder_id.strip(), "count": len(children), "nodes": children}
+
+        root_nodes = self._list_wiki_children(union_id, root_id)
+        if not project_name or not project_name.strip():
+            return {"folder_id": root_id, "count": len(root_nodes), "nodes": root_nodes}
+
+        needle = project_name.strip().lower()
+        match = next((n for n in root_nodes if n["name"].lower() == needle), None)
+        if match is None:
+            match = next((n for n in root_nodes if needle in n["name"].lower()), None)
+        if match is None:
+            return {
+                "error": f"wiki_folder_not_found: {project_name}",
+                "available_folders": [n["name"] for n in root_nodes],
+            }
+        children = self._list_wiki_children(union_id, match["node_id"])
+        return {
+            "folder_name": match["name"],
+            "folder_id": match["node_id"],
+            "count": len(children),
+            "nodes": children,
+        }
+
+    @staticmethod
+    def _extract_block_text(block: dict[str, Any]) -> str:
+        btype = str(block.get("blockType") or "").strip()
+        inner = block.get(btype) if btype and isinstance(block.get(btype), dict) else None
+
+        if btype == "heading" and isinstance(inner, dict):
+            level_raw = str(inner.get("level") or "heading-1")
+            digits = "".join(ch for ch in level_raw if ch.isdigit())
+            level = max(1, min(6, int(digits))) if digits else 1
+            text = str(inner.get("text") or "").strip()
+            return f"{'#' * level} {text}" if text else ""
+
+        if isinstance(inner, dict) and isinstance(inner.get("text"), str) and inner["text"].strip():
+            text = inner["text"].strip()
+            if btype == "unorderedList":
+                return f"- {text}"
+            if btype == "orderedList":
+                return f"1. {text}"
+            return text
+
+        # Fallback: recursively collect text fields from elements/children
+        parts: list[str] = []
+
+        def _walk(obj: Any) -> None:
+            if isinstance(obj, dict):
+                if isinstance(obj.get("text"), str) and obj["text"]:
+                    parts.append(obj["text"])
+                    return
+                for v in obj.values():
+                    _walk(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _walk(item)
+
+        _walk(inner if inner is not None else block)
+        return "".join(parts).strip()
+
+    def read_wiki_doc(
+        self,
+        staff_id: str | None,
+        *,
+        node_id: str,
+        max_chars: int = 4000,
+    ) -> dict[str, Any]:
+        cleaned_id = node_id.strip()
+        if not cleaned_id:
+            raise ValueError("node_id is required")
+        limit = max(200, min(12000, int(max_chars)))
+        union_id = self.resolve_union_id(staff_id)
+        path = f"/v1.0/doc/suites/documents/{quote(cleaned_id, safe='')}/blocks"
+        resp = self._openapi_request("GET", path, query={"operatorId": union_id})
+        result = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        blocks = result.get("data") if isinstance(result.get("data"), list) else []
+
+        lines: list[str] = []
+        for blk in blocks:
+            if isinstance(blk, dict):
+                line = self._extract_block_text(blk)
+                if line:
+                    lines.append(line)
+        full_text = "\n".join(lines)
+        truncated = len(full_text) > limit
+        return {
+            "node_id": cleaned_id,
+            "total_blocks": len(blocks),
+            "truncated": truncated,
+            "content": full_text[:limit],
+        }
+
 
 def compute_bot_callback_signature(app_secret: str, timestamp: str) -> str:
     """Compute DingTalk robot HTTP callback signature: Base64(HMAC-SHA256(secret, timestamp + '\\n' + secret))."""
@@ -991,6 +1171,14 @@ class BotChatHandler:
                     is_done=bool(args.get("is_done", True)),
                 )
                 return {"ok": True, **res}
+            if name == "list_wiki_docs":
+                project_name = str(args.get("project_name") or "").strip() or None
+                folder_id = str(args.get("folder_id") or "").strip() or None
+                return self._cloud.list_wiki_docs(user_id, project_name=project_name, folder_id=folder_id)
+            if name == "read_wiki_doc":
+                node_id = str(args.get("node_id") or "").strip()
+                max_chars = int(args.get("max_chars", 4000))
+                return self._cloud.read_wiki_doc(user_id, node_id=node_id, max_chars=max_chars)
             return {"error": f"unknown_tool: {name}"}
         except DingTalkAPIError as exc:
             logger.warning("DingTalk cloud tool %s failed: %s", name, exc)

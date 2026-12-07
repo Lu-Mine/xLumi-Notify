@@ -217,6 +217,7 @@ def load_config(
     card_callback_secret = _env_str("DINGTALK_CARD_CALLBACK_SECRET") or None
     projects_base_id = _env_str("DINGTALK_PROJECTS_BASE_ID")
     projects_sheet_id = _env_str("DINGTALK_PROJECTS_SHEET_ID")
+    wiki_root_node_id = _env_str("DINGTALK_WIKI_ROOT_NODE_ID")
     operator_union_id = _env_str("DINGTALK_OPERATOR_UNION_ID")
     api_base = _env_str("DINGTALK_API_BASE", "https://api.dingtalk.com").rstrip("/")
     at_on_error = _env_str("DINGTALK_AT_ON_ERROR", "none").lower()
@@ -257,6 +258,7 @@ def load_config(
         card_callback_secret=card_callback_secret,
         projects_base_id=projects_base_id,
         projects_sheet_id=projects_sheet_id,
+        wiki_root_node_id=wiki_root_node_id,
         operator_union_id=operator_union_id,
         api_base=api_base,
         mock_log_path=_env_str("DINGTALK_MOCK_LOG", default_mock_log),

@@ -52,6 +52,7 @@ class DingTalkConfig:
     card_callback_secret: str | None = None
     projects_base_id: str = ""
     projects_sheet_id: str = ""
+    wiki_root_node_id: str = ""
     operator_union_id: str = ""
     api_base: str = "https://api.dingtalk.com"
     mock_log_path: str = "data/mock-dingtalk.jsonl"
