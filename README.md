@@ -40,6 +40,15 @@
    - 失败数 ≥ `min_errors`（默认 20）且失败率 ≥ `error_rate_threshold`（默认 5%）才出一次 `magpie.degraded`（橙卡：失败 / 窗口调用 / 窗口 / 主要来源），持续降级不重复报；回到阈值以下出一次 `magpie.recovered`。
    - 基线与事故标记存在 SQLite `internal_state`，重启不丢窗口；网关侧只要一个能读用量的 caller key（`MAGPIE_USAGE_TOKEN`），没配就整个采集器不启动。
 
+9. **Lumi 查 wb2api 积分与用量（只读）**
+   - [xlumi_notify/wb2api.py](xlumi_notify/wb2api.py) 用面板自己的 `api_key`（`Authorization: Bearer`）读四个只读接口：`/panel/api/overview`、`/panel/api/credit_history`、`/panel/api/usage`、`/panel/api/request_metrics`。签到、任务领取、余额刷新、重启一律不碰。
+   - 单聊机器人新增工具 `get_wb2api_status`，`scope` 三选一：
+     - `credits`（默认）：账号数、总积分与按域拆分、每号余额、最近的到期批次与 `WB2API_EXPIRY_WARN_DAYS` 内到期积分、低于 `WB2API_LOW_CREDIT_THRESHOLD` 的账号、今日消耗/入账（本地时区当日流水）、池健康（healthy/cooling/disabled/paused）与余额快照年龄；`account` 参数可按昵称片段或 uid 前缀只看一个号。
+     - `usage`：默认统计本地时区「今日」，给 `hours` 则改为滚动窗口；请求数、失败数与失败率、token（含 prompt/completion/缓存命中率）、积分与每百万 token 单价、平均耗时与 TPS、按模型/账号/域的积分分摊、近 6 个时段与峰值小时。
+     - `health`：请求成功率、失败数、近期失败明细、账号池水位、模型锁、代理出口状态与延迟。
+   - 每份视图都带一句由代码算好的 `summary`，模型只转述不估数；面板不可达或密钥不匹配时返回 `wb2api_unavailable` 与原因，未配置时返回 `wb2api_not_configured`，不会让机器人拿旧印象报数。
+   - 面板响应带 15s 进程内缓存，连续追问不会反复打面板；只读能力，不产生任何推送。
+
 ## 本地快速启动（无需真实密钥）
 
 环境要求：Python 3.10+（无额外依赖）。
@@ -81,7 +90,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 2. 验通后也不关闭 PR / 安全 / 验证码邮件。
 3. GitHub 通知与邮件全部保留，不镜像整表到钉钉。
 4. 备份「快照成功」不等于「验证可恢复」，恢复卡片须注明不含恢复演练校验。
-5. 不纳入：本机 wb2api 调试、私人聊天、所有用户的业务消息。
+5. 不纳入自动推送：本机 wb2api 调试、私人聊天、所有用户的业务消息；wb2api 的积分与用量只在单聊里按需查询（见上方第 9 条），不主动推。
 6. 备案号不硬编码进公开仓库，靠构建/部署环境注入。
 
 ## 最小上线步骤（涉及外部动作前先确认）

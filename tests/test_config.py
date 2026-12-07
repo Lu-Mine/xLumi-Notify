@@ -236,5 +236,55 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(by_id["explicit-off"].alert_on_success)
 
 
+    def test_wb2api_defaults_to_disabled_without_key(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg = load_config(env_file=None, dev_mode=True)
+        self.assertEqual(cfg.wb2api.base_url, "http://127.0.0.1:8318")
+        self.assertEqual(cfg.wb2api.api_key, "")
+        self.assertFalse(cfg.wb2api.enabled)
+        self.assertEqual(cfg.wb2api.low_credit_threshold, 100)
+        self.assertEqual(cfg.wb2api.expiry_warn_days, 7)
+        self.assertEqual(cfg.wb2api.timeout_seconds, 8.0)
+
+    def test_wb2api_env_overrides_and_validation(self) -> None:
+        env = {
+            "WB2API_BASE_URL": "https://api.xlumi.cn/",
+            "WB2API_API_KEY": "wb2-key",
+            "WB2API_LOW_CREDIT_THRESHOLD": "250",
+            "WB2API_EXPIRY_WARN_DAYS": "3",
+            "WB2API_TIMEOUT_SECONDS": "4.5",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = load_config(env_file=None, dev_mode=True)
+        self.assertEqual(cfg.wb2api.base_url, "https://api.xlumi.cn")
+        self.assertTrue(cfg.wb2api.enabled)
+        self.assertEqual(cfg.wb2api.low_credit_threshold, 250)
+        self.assertEqual(cfg.wb2api.expiry_warn_days, 3)
+        self.assertEqual(cfg.wb2api.timeout_seconds, 4.5)
+
+        for bad in (
+            {"WB2API_BASE_URL": "127.0.0.1:8318"},
+            {"WB2API_BASE_URL": "http://127.0.0.1:8318", "WB2API_TIMEOUT_SECONDS": "0"},
+            {"WB2API_BASE_URL": "http://127.0.0.1:8318", "WB2API_EXPIRY_WARN_DAYS": "-1"},
+        ):
+            with mock.patch.dict(os.environ, bad, clear=True):
+                with self.assertRaises(ConfigError):
+                    load_config(env_file=None, dev_mode=True)
+
+    def test_wb2api_json_config_wins_over_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sources_wb2api.json"
+            path.write_text(
+                json.dumps({"wb2api": {"base_url": "http://10.0.0.5:8318", "api_key": "json-key", "expiry_warn_days": 14}}),
+                encoding="utf-8",
+            )
+            env = {"WB2API_BASE_URL": "http://127.0.0.1:8318", "WB2API_API_KEY": "env-key"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                cfg = load_config(config_path=str(path), env_file=None, dev_mode=True)
+        self.assertEqual(cfg.wb2api.base_url, "http://10.0.0.5:8318")
+        self.assertEqual(cfg.wb2api.api_key, "json-key")
+        self.assertEqual(cfg.wb2api.expiry_warn_days, 14)
+
+
 if __name__ == "__main__":
     unittest.main()

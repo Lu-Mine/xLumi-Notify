@@ -12,8 +12,10 @@ from xlumi_notify.bot_chat import (
     AI_CARD_STATUS_FINISHED,
     AI_CARD_STATUS_INPUTING,
     AI_CARD_STATUS_PROCESSING,
+    BOT_TOOL_DEFINITIONS,
     BotChatHandler,
     DingTalkCloudClient,
+    TOOL_STATUS_HINTS,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
     is_short_plain_reply,
@@ -1192,6 +1194,104 @@ class TestStreamingAICard(unittest.TestCase):
         self.assertEqual(len(tool_messages), 7)
         self.assertTrue(json.loads(tool_messages[3]["content"]).get("confirmation_required"))
         self.assertIn("target_not_whitelisted", json.loads(tool_messages[6]["content"]).get("error", ""))
+
+
+class _StubWb2api:
+    """Records bot tool calls and returns a canned panel view."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        self.calls: list[dict[str, Any]] = []
+
+    def query(self, *, scope: str = "credits", hours: int | None = None, account: str | None = None) -> dict[str, Any]:
+        self.calls.append({"scope": scope, "hours": hours, "account": account})
+        return self.payload
+
+
+class TestWb2apiBotTool(unittest.TestCase):
+    def test_tool_is_registered_with_scope_parameter(self) -> None:
+        names = [item["function"]["name"] for item in BOT_TOOL_DEFINITIONS]
+        self.assertIn("get_wb2api_status", names)
+        self.assertIn("get_wb2api_status", TOOL_STATUS_HINTS)
+        spec = next(item for item in BOT_TOOL_DEFINITIONS if item["function"]["name"] == "get_wb2api_status")
+        self.assertEqual(spec["function"]["parameters"]["properties"]["scope"]["enum"], ["credits", "usage", "health"])
+
+    def test_tool_dispatches_scope_hours_and_account(self) -> None:
+        stub = _StubWb2api({"summary": "12 个账号共 5321 积分；今日消耗 14.5。", "total_credits": 5321})
+        fake_llm = _FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_wb2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_wb2api_status",
+                                            "arguments": json.dumps(
+                                                {"scope": "usage", "hours": 72, "account": "lu-mine"}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "近 72 小时用了 55.5 积分。"}}]},
+            ]
+        )
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_client=stub,  # type: ignore[arg-type]
+            llm_client=fake_llm,
+        )
+        reply = handler.generate_reply("owner1", "wb2api 最近三天用了多少积分")
+
+        self.assertIn("55.5 积分", reply)
+        self.assertEqual(stub.calls, [{"scope": "usage", "hours": 72, "account": "lu-mine"}])
+        tool_messages = [m for m in fake_llm.calls[-1] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertIn("5321", json.loads(tool_messages[0]["content"])["summary"])
+
+    def test_unconfigured_client_reports_reason_to_llm(self) -> None:
+        from xlumi_notify.wb2api import Wb2apiPanelClient as RealClient
+
+        fake_llm = _FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_wb2",
+                                        "type": "function",
+                                        "function": {"name": "get_wb2api_status", "arguments": "{}"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "wb2api 还没配密钥。"}}]},
+            ]
+        )
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+            wb2api_client=RealClient(AppConfig().wb2api),
+            llm_client=fake_llm,
+        )
+        handler.generate_reply("owner1", "wb2api 还有多少积分")
+        tool_messages = [m for m in fake_llm.calls[-1] if m.get("role") == "tool"]
+        payload = json.loads(tool_messages[0]["content"])
+        self.assertEqual(payload["error"], "wb2api_not_configured")
 
 
 if __name__ == "__main__":

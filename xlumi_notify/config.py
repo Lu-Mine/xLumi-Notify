@@ -20,6 +20,7 @@ from .models import (
     ProjectRuntimeConfig,
     SourceConfig,
     SystemdUnitConfig,
+    Wb2apiConfig,
 )
 
 _PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -490,6 +491,35 @@ def load_config(
         action_url=magpie_action_url,
     )
 
+    raw_wb2api = raw.get("wb2api") if isinstance(raw.get("wb2api"), dict) else {}
+    wb2api_url = str(
+        raw_wb2api.get("base_url") or _env_str("WB2API_BASE_URL", "http://127.0.0.1:8318")
+    ).strip().rstrip("/")
+    if wb2api_url and not (wb2api_url.startswith("http://") or wb2api_url.startswith("https://")):
+        raise ConfigError(f"Invalid wb2api base_url: {wb2api_url!r}")
+    wb2api_timeout = float(
+        raw_wb2api.get("timeout_seconds") or _env_float("WB2API_TIMEOUT_SECONDS", 8.0)
+    )
+    if wb2api_timeout <= 0:
+        raise ConfigError(f"Invalid wb2api timeout_seconds: {wb2api_timeout}")
+    wb2api_low_credit = int(
+        raw_wb2api.get("low_credit_threshold") or _env_int("WB2API_LOW_CREDIT_THRESHOLD", 100)
+    )
+    if wb2api_low_credit < 0:
+        raise ConfigError(f"Invalid wb2api low_credit_threshold: {wb2api_low_credit}")
+    wb2api_expiry_days = int(
+        raw_wb2api.get("expiry_warn_days") or _env_int("WB2API_EXPIRY_WARN_DAYS", 7)
+    )
+    if wb2api_expiry_days < 0:
+        raise ConfigError(f"Invalid wb2api expiry_warn_days: {wb2api_expiry_days}")
+    wb2api = Wb2apiConfig(
+        base_url=wb2api_url,
+        api_key=str(raw_wb2api.get("api_key") or _env_str("WB2API_API_KEY")).strip(),
+        timeout_seconds=wb2api_timeout,
+        low_credit_threshold=wb2api_low_credit,
+        expiry_warn_days=wb2api_expiry_days,
+    )
+
     return AppConfig(
         host=_env_str("XLUMI_NOTIFY_HOST", "127.0.0.1"),
         port=_env_int("XLUMI_NOTIFY_PORT", 8787),
@@ -506,6 +536,7 @@ def load_config(
         monitors=tuple(monitors),
         dingtalk=dingtalk,
         magpie=magpie,
+        wb2api=wb2api,
         admin_token=admin_token,
         llm_base_url=_env_str("LLM_BASE_URL").rstrip("/"),
         llm_api_key=_env_str("LLM_API_KEY"),

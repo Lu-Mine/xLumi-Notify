@@ -127,6 +127,21 @@ class MagpieConfig:
 
 
 @dataclass(frozen=True)
+class Wb2apiConfig:
+    """WorkBuddy2API panel (read-only): credits, expiry buckets, usage and health."""
+
+    base_url: str = ""
+    api_key: str = ""
+    timeout_seconds: float = 8.0
+    low_credit_threshold: int = 100
+    expiry_warn_days: int = 7
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.base_url and self.api_key)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8787
@@ -143,6 +158,7 @@ class AppConfig:
     monitors: tuple[MonitorConfig, ...] = ()
     dingtalk: DingTalkConfig = field(default_factory=DingTalkConfig)
     magpie: MagpieConfig = field(default_factory=MagpieConfig)
+    wb2api: Wb2apiConfig = field(default_factory=Wb2apiConfig)
     admin_token: str | None = None
     llm_base_url: str = ""
     llm_api_key: str = ""

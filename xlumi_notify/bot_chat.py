@@ -22,6 +22,7 @@ from .clock import Clock, SystemClock, format_display_time
 from .dingtalk import DEFAULT_ICON_BASE_URL, ICON_ASSET_VERSION, DingTalkTokenManager
 from .models import AppConfig, DingTalkConfig
 from .ops_probes import OpsProbeService
+from .wb2api import Wb2apiPanelClient
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ TOOL_STATUS_HINTS: dict[str, str] = {
     "probe_service_health": "正在探测服务健康…",
     "read_service_logs": "正在拉取服务日志…",
     "get_repo_activity": "正在查询 GitHub 动态…",
+    "get_wb2api_status": "正在查询 wb2api 积分与用量…",
     "restart_runtime_service": "正在执行受控重启…",
     "rerun_failed_workflow": "正在处理 CI 重跑…",
 }
@@ -88,6 +90,7 @@ BOT_SYSTEM_PROMPT = (
     "- 回答项目“实际情况 / 最新进度 / 是否正常”时，必须先调用现实探针（inspect_runtime_status / probe_service_health / get_repo_activity / get_notify_status）获取真实运行态，再对照 AI 表格（list_projects），不得只复述表格旧文字；若表格明显滞后于现实，直指差异并询问是否同步更新；\n"
     "- 收到“改项目状态”指令时，先核查该项目最新现实状态与未完成待办（list_todos）；若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理；\n"
     "- 查阅知识库优先用 search_wiki_docs 按关键词全库检索，再用 read_wiki_doc 读正文；新建运维记录/复盘文档用 create_wiki_doc，向指定文档末尾追加内容用 append_wiki_doc；禁止直接覆盖已有文档正文或删除节点，若主人提出覆盖或删除，只能说明影响并提示先在对话中确认；\n"
+    "- 回答 WorkBuddy2API／wb2api（api.xlumi.cn 网关面板）的积分余额、到期批次、今日消耗、用量与成功率时，先调 get_wb2api_status 取面板真实数据（scope=credits/usage/health）；积分、token、百分比、耗时一律照抄工具返回值与 summary，禁止凭印象估算或自行外推；工具返回 error 时如实区分「未配置」与「面板不可达」；该工具只读，不要提议由你直接改面板的账号权重、配置或签到，需要动面板时只说明该去哪改；\n"
     "- 执行 restart_runtime_service 或 rerun_failed_workflow 前，必须先说明目标与影响；仅当主人明确下达执行指令或二次确认后，才传 confirm=true 真正执行（未确认前先不传 confirm=true 做预检）；重启后根据工具自动回查的结果汇报服务是否恢复；\n"
     "- 新建具体项目的钉钉待办时标题带上对应项目前缀（例如 [ETScaper] ...）；必须先调用工具获取真实数据，禁止编造状态、日志或文档内容。\n"
     "排版与移动端适配规则：\n"
@@ -469,6 +472,31 @@ BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "limit": {
                         "type": "integer",
                         "description": "每类最多返回条数（1-15，默认 5）",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_wb2api_status",
+            "description": "只读查询 WorkBuddy2API（wb2api，api.xlumi.cn）面板：账号积分余额与到期批次、今日积分消耗与入账、请求用量（token、缓存命中、按模型与账号的积分分摊）、网关健康（请求成功率、近期失败、账号池与代理出口）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["credits", "usage", "health"],
+                        "description": "credits=积分余额与到期（默认）；usage=用量窗口；health=运行健康与代理",
+                    },
+                    "hours": {
+                        "type": "integer",
+                        "description": "scope=usage 时的滚动窗口小时数（如 24、72、168）；省略则按本地时区「今日」统计",
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "可选，scope=credits 时按昵称片段或 uid 前缀只看一个账号",
                     },
                 },
             },
@@ -2574,6 +2602,7 @@ class BotChatHandler:
         get_status_fn: Callable[[int], dict[str, Any]],
         cloud_client: DingTalkCloudClient | None = None,
         ops_probes: OpsProbeService | None = None,
+        wb2api_client: Wb2apiPanelClient | None = None,
         llm_client: OpenAIChatClient | None = None,
         reply_fn: Callable[[str, str], tuple[int, str]] | None = None,
         max_history_messages: int = 20,
@@ -2590,6 +2619,10 @@ class BotChatHandler:
             tz_offset_hours=config.display_tz_offset_hours,
         )
         self._ops = ops_probes or OpsProbeService(config)
+        self._wb2api = wb2api_client or Wb2apiPanelClient(
+            config.wb2api,
+            tz_offset_hours=config.display_tz_offset_hours,
+        )
         self._llm = llm_client or OpenAIChatClient(
             base_url=config.llm_base_url,
             api_key=config.llm_api_key,
@@ -2734,6 +2767,14 @@ class BotChatHandler:
                 node_id = str(args.get("node_id") or "").strip()
                 content = str(args.get("content") or "")
                 return self._cloud.append_wiki_doc(user_id, node_id=node_id, content=content)
+            if name == "get_wb2api_status":
+                scope = str(args.get("scope") or "credits").strip() or "credits"
+                raw_hours = args.get("hours")
+                hours: int | None = None
+                if raw_hours is not None and str(raw_hours).strip() != "":
+                    hours = max(1, min(1440, int(raw_hours)))
+                account = str(args.get("account") or "").strip() or None
+                return self._wb2api.query(scope=scope, hours=hours, account=account)
             if name == "inspect_runtime_status":
                 pid = str(args.get("project_id") or "").strip() or None
                 include_host = bool(args.get("include_host", True))
