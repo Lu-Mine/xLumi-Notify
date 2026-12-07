@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -179,21 +180,16 @@ def render_dingtalk_payload(
             lines.append(link_line)
 
     else:
-        severity_labels = {
-            "info": "通知",
-            "warning": "告警",
-            "error": "故障",
-            "recovery": "恢复",
-        }
-        prefix = severity_labels.get(event.severity, "通知")
-        title = f"[{prefix}] {_escape_md_inline(event.title)}"
-        lines.append(f"### {prefix} · {_escape_md_inline(event.title)}")
-        lines.append(f"- 来源：`{event.source_id}` · 环境：`{event.environment}` · 类型：`{event.event_type}`")
-        lines.append(f"- 摘要：{_escape_md_inline(event.summary)}")
-        lines.append(f"- 时间：{occurred_display}")
-        link_line = _format_links_line(event)
-        if link_line:
-            lines.append(link_line)
+        ctx = build_card_context(
+            event,
+            tz_offset_hours=tz_offset_hours,
+            public_base_url=public_base_url,
+            run_view_secret=run_view_secret,
+        )
+        _matched_key, layout = render_card_layout(event, ctx=ctx)
+        label = layout.label or SEVERITY_LABELS.get(event.severity, "通知")
+        title = f"[{label}] {_escape_md_inline(layout.header_title) or _escape_md_inline(event.title)}"
+        lines.extend(_markdown_lines_from_layout(layout, event, ctx))
 
     at_payload: dict[str, Any] = {
         "atMobiles": [],
@@ -240,6 +236,587 @@ HEADER_COLOR_TOKENS: dict[str, tuple[str, str]] = {
     "orange": ("extended_yellow0_color", "common_orange1_color"),
     "blue": ("extended_blue0_color", "common_blue1_color"),
 }
+
+SEVERITY_LABELS: dict[str, str] = {
+    "info": "通知",
+    "warning": "告警",
+    "error": "故障",
+    "recovery": "恢复",
+}
+
+SEVERITY_STYLES: dict[str, tuple[str, str]] = {
+    "info": ("blue", "status-info"),
+    "warning": ("orange", "status-warn"),
+    "error": ("red", "status-err"),
+    "recovery": ("green", "status-ok"),
+}
+
+EVENT_FAMILY_LABELS: dict[str, str] = {
+    "deploy": "部署",
+    "monitor": "监控",
+    "backup": "备份",
+    "heartbeat": "探活",
+    "service": "服务",
+    "task": "任务",
+    "review": "审核",
+    "app": "应用",
+}
+
+
+# --------------------------------------------------------------------------------------------
+# Shared card layout primitives
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CardLayout:
+    """Renderer-independent card content produced by a registered event-type style."""
+
+    header_color: str = "blue"
+    type_icon_key: str = "status-info"
+    header_title: str = ""
+    headline: str = ""
+    source_label: str = ""
+    label: str = ""
+    # Each slot: (lucide_key, 2-char label, value)
+    grid_items: tuple[tuple[str, str, str], ...] = ()
+    detail_item: tuple[str, str, str] = ("", "", "")
+    # Each button: (label <= 4 chars, pc_url, mobile_url, lucide_btn_key)
+    buttons: tuple[tuple[str, str, str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class CardContext:
+    """Rendering context shared by markdown and card payloads."""
+
+    occurred_display: str
+    time_label: str
+    tz_offset_hours: int = 8
+    public_base_url: str = ""
+    run_view_secret: str = ""
+
+
+@dataclass(frozen=True)
+class TypeStyle:
+    """Registry entry: one family label plus the function that lays out the card."""
+
+    label: str
+    render: Callable[[NormalizedEvent, CardContext], CardLayout]
+
+
+def _meta_str(meta: dict[str, Any], key: str, default: str = "-") -> str:
+    value = meta.get(key)
+    if value is None or value == "":
+        return default
+    return _escape_md_inline(str(value))
+
+
+def _meta_int(meta: dict[str, Any], key: str) -> int | None:
+    value = meta.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _format_size_bytes(raw: Any) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        return "-"
+    size = float(raw)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return "-"
+
+
+def _format_duration(raw: Any) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        return "-"
+    total = int(round(float(raw)))
+    if total < 60:
+        return f"{total}s"
+    minutes, seconds = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+def _short_url(url: str | None) -> str:
+    """Trim a URL down to host + path so it fits a card value cell."""
+    if not url:
+        return "-"
+    parsed = urllib.parse.urlsplit(url)
+    text = f"{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
+    text = text.rstrip("/") or parsed.netloc or "-"
+    return text[:40] + "…" if len(text) > 40 else text
+
+
+def _tls_remaining_text(meta: dict[str, Any]) -> str:
+    days = _meta_int(meta, "tls_days_left")
+    if days is None:
+        return "-"
+    if days < 0:
+        return f"已过期 {-days} 天"
+    return f"剩 {days} 天"
+
+
+def _is_failure_event(event: NormalizedEvent) -> bool:
+    """Classify a family event (e.g. backup.started) without relying on a raw type string."""
+    tail = event.event_type.rsplit(".", 1)[-1]
+    if tail in ("failed", "fail", "down", "error", "expired"):
+        return True
+    if tail in ("succeeded", "success", "up", "finished", "ok", "recovered"):
+        return False
+    return event.severity == "error"
+
+
+def _display_name(event: NormalizedEvent) -> str:
+    """Preferred human name for the header; never the raw dotted event type."""
+    for key in ("monitor_name", "project_id", "display_name"):
+        candidate = str(event.meta.get(key) or "").strip()
+        if candidate:
+            return candidate
+    title = event.title.strip()
+    if title.lower() == event.event_type:
+        return ""
+    return title
+
+
+def _with_suffix(base: str, suffix: str) -> str:
+    """Compose a card header title; card headers never use middot separators."""
+    return f"{base} {suffix}" if suffix else base
+
+
+def _notice_name(event: NormalizedEvent) -> str:
+    """Human name for notice-style headers: prefer the real title, then the project."""
+    title = event.title.strip()
+    if title and title.lower() != event.event_type:
+        return title
+    return _meta_str(event.meta, "project_id", default="")
+
+
+def _standard_buttons(event: NormalizedEvent) -> tuple[tuple[str, str, str, str], ...]:
+    buttons: list[tuple[str, str, str, str]] = []
+    if event.url:
+        buttons.append(("查看详情", event.url, event.url, "btn-detail"))
+    if event.secondary_url:
+        buttons.append(("关联入口", event.secondary_url, event.secondary_url, "btn-link"))
+    return tuple(buttons)
+
+
+# --------------------------------------------------------------------------------------------
+# Per-type styles (each one is registered in TYPE_STYLES below)
+# --------------------------------------------------------------------------------------------
+
+
+def _style_deploy(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    is_ok = event.event_type == "deploy.succeeded"
+    display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
+    branch = str(event.meta.get("branch") or "-")
+    attempt = event.meta.get("run_attempt")
+    commit_sha = str(event.meta.get("commit_sha") or "-")
+    commit_msg = _escape_md_inline(str(event.meta.get("commit_message") or ""))
+    actor = str(event.meta.get("actor") or "-")
+    conclusion = str(event.meta.get("conclusion") or "")
+    duration_sec = event.meta.get("duration_seconds")
+    duration_text = f"{int(duration_sec)}s" if isinstance(duration_sec, (int, float)) and duration_sec >= 0 else "-"
+
+    detail_item: tuple[str, str, str] = ("", "", "")
+    if attempt and int(attempt) > 1:
+        detail_item = ("cat-user", "触发", f"{actor}（第 {attempt} 次）")
+    elif actor and actor != "-":
+        detail_item = ("cat-user", "触发", actor)
+
+    mobile_run_url = build_mobile_run_url(
+        ctx.public_base_url,
+        ctx.run_view_secret,
+        str(event.meta.get("repo") or ""),
+        event.meta.get("run_id"),
+        attempt or 1,
+    )
+
+    buttons: list[tuple[str, str, str, str]] = []
+    if is_ok:
+        if event.url:
+            buttons.append(("打开站点", event.url, event.url, "btn-site"))
+        if event.secondary_url:
+            buttons.append(("运行记录", event.secondary_url, mobile_run_url or event.secondary_url, "btn-log"))
+    else:
+        if event.url:
+            buttons.append(("运行记录", event.url, mobile_run_url or event.url, "btn-log"))
+        if event.secondary_url:
+            buttons.append(("打开站点", event.secondary_url, event.secondary_url, "btn-site"))
+
+    return CardLayout(
+        header_color="green" if is_ok else "red",
+        type_icon_key="status-ok" if is_ok else "status-err",
+        label="部署成功" if is_ok else "部署失败",
+        header_title=f"{display_name} {'部署成功' if is_ok else '部署失败'}",
+        headline=commit_msg
+        or (f"{display_name} 生产部署已完成" if is_ok else f"{display_name} 部署失败（{conclusion}）"),
+        source_label="GitHub Actions",
+        grid_items=(
+            ("cat-branch", "分支", branch),
+            ("cat-env", "环境", event.environment),
+            ("cat-commit", "提交", commit_sha),
+            ("cat-clock", "耗时", duration_text if is_ok else (conclusion or duration_text)),
+        ),
+        detail_item=detail_item,
+        buttons=tuple(buttons),
+    )
+
+
+def _style_monitor(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    is_backup = "backup" in (event.monitor_id or "")
+    monitor_name = str(event.meta.get("monitor_name") or event.title)
+    short_name = monitor_name.replace("Windows -> LumiNAS 备份", "Windows 备份")
+    source_label = "LumiNAS 备份" if is_backup else "定时监控"
+    status_cat = "cat-backup" if is_backup else "cat-layers"
+    detail_item: tuple[str, str, str] = ("", "", "")
+
+    if event.event_type == "monitor.overdue":
+        header_color = "orange"
+        type_icon_key = "status-warn"
+        label = "逾期"
+        header_title = f"{short_name} 逾期"
+        elapsed_h = event.meta.get("elapsed_hours")
+        threshold_h = event.meta.get("threshold_hours")
+        last_ok = event.meta.get("last_success_at")
+        last_ok_short = (
+            format_display_time(parse_iso_datetime(str(last_ok)), ctx.tz_offset_hours)[5:16]
+            if last_ok
+            else "无记录"
+        )
+        grid_items = [
+            ("cat-env", "环境", event.environment),
+            (status_cat, "状态", "超过宽限"),
+            ("cat-clock", "上次", last_ok_short),
+            ("cat-clock", "已过", f"{elapsed_h}h / {threshold_h}h" if elapsed_h is not None else "首装逾期"),
+        ]
+        hint = str(event.meta.get("runbook_hint") or "").strip()
+        if hint:
+            detail_item = ("cat-wrench", "排查", hint)
+    elif event.event_type == "monitor.failed":
+        header_color = "red"
+        type_icon_key = "status-err"
+        label = "失败"
+        header_title = f"{short_name} 失败"
+        grid_items = [
+            ("cat-env", "环境", event.environment),
+            (status_cat, "状态", "执行出错"),
+            ("", "", ""),
+            ("", "", ""),
+        ]
+        hint = str(event.meta.get("runbook_hint") or "").strip()
+        if hint:
+            detail_item = ("cat-wrench", "排查", hint)
+    else:
+        header_color = "green"
+        type_icon_key = "status-recover"
+        label = "恢复"
+        header_title = f"{short_name} 恢复"
+        prev_state = str(event.meta.get("previous_state") or "异常")
+        downtime_h = event.meta.get("incident_duration_hours")
+        grid_items = [
+            ("cat-env", "环境", event.environment),
+            (status_cat, "状态", "已恢复"),
+            ("cat-layers", "原状", prev_state),
+            ("cat-clock", "持续", f"{downtime_h}h" if downtime_h is not None else "-"),
+        ]
+        if is_backup:
+            detail_item = ("cat-info", "说明", "仅确认最新快照已保存，不含恢复演练校验")
+
+    return CardLayout(
+        header_color=header_color,
+        type_icon_key=type_icon_key,
+        label=label,
+        header_title=header_title,
+        headline=_escape_md_inline(event.summary),
+        source_label=source_label,
+        grid_items=tuple(grid_items),
+        detail_item=detail_item,
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_backup(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    is_ok = not _is_failure_event(event)
+    status_text = "成功" if is_ok else "失败"
+    label = f"备份{status_text}"
+    target = _meta_str(event.meta, "target")
+    snapshot = _meta_str(event.meta, "snapshot_id")
+    detail_item: tuple[str, str, str] = ("", "", "")
+    hint = str(event.meta.get("runbook_hint") or event.meta.get("reason") or "").strip()
+    if not is_ok and hint:
+        detail_item = ("cat-wrench", "排查", _escape_md_inline(hint))
+    return CardLayout(
+        header_color="green" if is_ok else "red",
+        type_icon_key="status-ok" if is_ok else "status-err",
+        label=label,
+        header_title=_with_suffix(label, "" if target == "-" else target),
+        headline=_escape_md_inline(event.summary),
+        source_label="备份任务",
+        grid_items=(
+            ("cat-info", "状态", status_text),
+            ("cat-backup", "快照", snapshot),
+            ("cat-layers", "大小", _format_size_bytes(event.meta.get("size_bytes"))),
+            ("cat-source", "目标", target),
+        ),
+        detail_item=detail_item,
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_heartbeat(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    is_ok = not _is_failure_event(event)
+    label = "探活正常" if is_ok else "探活失败"
+    probe_url = str(event.meta.get("probe_url") or event.url or "")
+    host = _short_url(probe_url or None)
+    latency_ms = _meta_int(event.meta, "latency_ms")
+    latency_text = f"{latency_ms}ms" if latency_ms is not None else "-"
+    return CardLayout(
+        header_color="green" if is_ok else "red",
+        type_icon_key="status-ok" if is_ok else "status-err",
+        label=label,
+        header_title=_with_suffix(label, "" if host == "-" else host),
+        headline=_escape_md_inline(event.summary),
+        source_label="定时探活",
+        grid_items=(
+            ("cat-info", "状态", "正常" if is_ok else "失败"),
+            ("cat-source", "探址", host),
+            ("cat-clock", "耗时", latency_text),
+            ("cat-env", "环境", event.environment),
+        ),
+        detail_item=("cat-source", "地址", probe_url) if probe_url else ("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_service(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    project = _meta_str(event.meta, "project_id")
+    service_url = str(event.meta.get("url") or event.url or "")
+    status_code = event.meta.get("status_code")
+    status_code_text = (
+        str(int(status_code))
+        if isinstance(status_code, (int, float)) and not isinstance(status_code, bool)
+        else "-"
+    )
+    tls_text = _tls_remaining_text(event.meta)
+    tail = event.event_type.rsplit(".", 1)[-1]
+
+    if tail == "cert_expiring" or "expiring" in tail:
+        header_color, type_icon_key, label = "orange", "status-warn", "证书将到期"
+        grid_items = [
+            ("cat-clock", "剩余", tls_text),
+            ("cat-layers", "项目", project),
+            ("cat-env", "环境", event.environment),
+            ("cat-info", "状态", "将到期"),
+        ]
+    elif _is_failure_event(event):
+        header_color, type_icon_key, label = "red", "status-err", "服务不可达"
+        grid_items = [
+            ("cat-info", "状态", "不可达"),
+            ("cat-layers", "项目", project),
+            ("cat-env", "状态码", status_code_text),
+            ("cat-clock", "证书", tls_text),
+        ]
+    else:
+        header_color, type_icon_key, label = "green", "status-recover", "服务恢复"
+        grid_items = [
+            ("cat-info", "状态", "已恢复"),
+            ("cat-layers", "项目", project),
+            ("cat-env", "状态码", status_code_text),
+            ("cat-clock", "证书", tls_text),
+        ]
+
+    return CardLayout(
+        header_color=header_color,
+        type_icon_key=type_icon_key,
+        label=label,
+        header_title=_with_suffix(label, "" if project == "-" else project),
+        headline=_escape_md_inline(event.summary),
+        source_label="服务探活",
+        grid_items=tuple(grid_items),
+        detail_item=("cat-source", "地址", service_url) if service_url else ("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_task(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    is_ok = not _is_failure_event(event)
+    label = "任务完成" if is_ok else "任务失败"
+    project = _meta_str(event.meta, "project_id")
+    task_id = _meta_str(event.meta, "task_id")
+    return CardLayout(
+        header_color="green" if is_ok else "red",
+        type_icon_key="status-ok" if is_ok else "status-err",
+        label=label,
+        header_title=_with_suffix(label, "" if task_id == "-" else task_id),
+        headline=_escape_md_inline(event.summary),
+        source_label="任务",
+        grid_items=(
+            ("cat-info", "状态", "完成" if is_ok else "失败"),
+            ("cat-layers", "项目", project),
+            ("cat-commit", "任务", task_id),
+            ("cat-clock", "耗时", _format_duration(event.meta.get("duration_seconds"))),
+        ),
+        detail_item=("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_review(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    project = _meta_str(event.meta, "project_id")
+    item_id = _meta_str(event.meta, "item_id")
+    count = _meta_int(event.meta, "count")
+    count_text = f"{count} 条" if count is not None else "-"
+    return CardLayout(
+        header_color="orange",
+        type_icon_key="status-warn",
+        label="待审",
+        header_title=_with_suffix("待审", "" if project == "-" else project),
+        headline=_escape_md_inline(event.summary),
+        source_label="审核",
+        grid_items=(
+            ("cat-info", "状态", "待审"),
+            ("cat-layers", "项目", project),
+            ("cat-commit", "条目", item_id),
+            ("cat-clock", "数量", count_text),
+        ),
+        detail_item=("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_app(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    project = _meta_str(event.meta, "project_id")
+    kind = _meta_str(event.meta, "kind")
+    # Routine notices are blue; an error/warning notice must still read as one at a glance.
+    header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
+    if event.severity not in ("error", "warning"):
+        header_color, type_icon_key = "blue", "status-info"
+    return CardLayout(
+        header_color=header_color,
+        type_icon_key=type_icon_key,
+        label="应用通知",
+        header_title=_with_suffix("应用通知", _notice_name(event)),
+        headline=_escape_md_inline(event.summary),
+        source_label="应用",
+        grid_items=(
+            ("cat-info", "类别", kind),
+            ("cat-layers", "项目", project),
+            ("cat-env", "环境", event.environment),
+            ("cat-source", "来源", event.source_id),
+        ),
+        detail_item=("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """Fallback for unregistered event types: readable severity layout, never the raw type string."""
+    header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
+    family = event.event_type.split(".", 1)[0]
+    family_label = EVENT_FAMILY_LABELS.get(family, family if "." in event.event_type else "通用")
+    return CardLayout(
+        header_color=header_color,
+        type_icon_key=type_icon_key,
+        label=SEVERITY_LABELS.get(event.severity, "通知"),
+        header_title=_escape_md_inline(event.title),
+        headline=_escape_md_inline(event.summary),
+        source_label=event.source_id,
+        grid_items=(
+            ("cat-env", "环境", event.environment),
+            ("cat-info", "级别", SEVERITY_LABELS.get(event.severity, "通知")),
+            ("cat-source", "来源", event.source_id),
+            ("cat-layers", "类别", family_label),
+        ),
+        detail_item=("cat-source", "地址", _short_url(event.url)) if event.url else ("", "", ""),
+        buttons=_standard_buttons(event),
+    )
+
+
+TYPE_STYLES: dict[str, TypeStyle] = {
+    "deploy.succeeded": TypeStyle("部署", _style_deploy),
+    "deploy.failed": TypeStyle("部署", _style_deploy),
+    "monitor.overdue": TypeStyle("监控", _style_monitor),
+    "monitor.failed": TypeStyle("监控", _style_monitor),
+    "monitor.recovered": TypeStyle("监控", _style_monitor),
+    "backup": TypeStyle("备份", _style_backup),
+    "backup.succeeded": TypeStyle("备份", _style_backup),
+    "backup.failed": TypeStyle("备份", _style_backup),
+    "heartbeat": TypeStyle("探活", _style_heartbeat),
+    "heartbeat.ok": TypeStyle("探活", _style_heartbeat),
+    "heartbeat.failed": TypeStyle("探活", _style_heartbeat),
+    "service": TypeStyle("服务", _style_service),
+    "service.down": TypeStyle("服务", _style_service),
+    "service.up": TypeStyle("服务", _style_service),
+    "service.cert_expiring": TypeStyle("服务", _style_service),
+    "task": TypeStyle("任务", _style_task),
+    "task.finished": TypeStyle("任务", _style_task),
+    "task.failed": TypeStyle("任务", _style_task),
+    "review": TypeStyle("审核", _style_review),
+    "review.pending": TypeStyle("审核", _style_review),
+    "app": TypeStyle("应用", _style_app),
+    "app.notice": TypeStyle("应用", _style_app),
+}
+
+
+def resolve_type_style(event_type: str) -> tuple[str, TypeStyle] | None:
+    """Match an event_type against the registry by the longest registered prefix."""
+    best_key = ""
+    for key in TYPE_STYLES:
+        if event_type == key or event_type.startswith(key + "."):
+            if len(key) > len(best_key):
+                best_key = key
+    if not best_key:
+        return None
+    return best_key, TYPE_STYLES[best_key]
+
+
+def build_card_context(
+    event: NormalizedEvent,
+    *,
+    tz_offset_hours: int = 8,
+    public_base_url: str = "",
+    run_view_secret: str = "",
+) -> CardContext:
+    occurred_display = format_display_time(parse_iso_datetime(event.occurred_at), tz_offset_hours)
+    return CardContext(
+        occurred_display=occurred_display,
+        time_label=occurred_display[5:16] if len(occurred_display) >= 16 else occurred_display,
+        tz_offset_hours=tz_offset_hours,
+        public_base_url=public_base_url,
+        run_view_secret=run_view_secret,
+    )
+
+
+def render_card_layout(event: NormalizedEvent, *, ctx: CardContext) -> tuple[str | None, CardLayout]:
+    """Return (matched registry key or None, layout) for an event."""
+    resolved = resolve_type_style(event.event_type)
+    if resolved is None:
+        return None, _style_severity(event, ctx)
+    key, style = resolved
+    return key, style.render(event, ctx)
+
+
+def _markdown_lines_from_layout(layout: CardLayout, event: NormalizedEvent, ctx: CardContext) -> list[str]:
+    """Render the same registered layout into DingTalk markdown lines (webhook/fallback channel)."""
+    heading = _escape_md_inline(layout.header_title) or _escape_md_inline(event.title)
+    lines = [f"### {heading}"]
+    for _icon_key, key, value in layout.grid_items:
+        if key and value:
+            lines.append(f"- {key}：{value}")
+    detail_icon, detail_key, detail_value = layout.detail_item
+    if detail_key and detail_value:
+        lines.append(f"- {detail_key}：{detail_value}")
+    lines.append(f"- 摘要：{_escape_md_inline(event.summary)}")
+    lines.append(f"- 时间：{ctx.occurred_display}")
+    link_line = _format_links_line(event)
+    if link_line:
+        lines.append(link_line)
+    return lines
 
 
 def _lucide_pair(icon_key: str, *, base_url: str = DEFAULT_ICON_BASE_URL) -> tuple[str, str]:
@@ -288,148 +865,25 @@ def render_card_params(
     - 2-character field labels for tight label columns.
     - Button labels <= 4 CJK characters so DingTalk never clips them.
     """
-    occurred_dt = parse_iso_datetime(event.occurred_at)
-    occurred_display = format_display_time(occurred_dt, tz_offset_hours)
-    time_label = occurred_display[5:16]  # "MM-DD HH:MM"
+    ctx = build_card_context(
+        event,
+        tz_offset_hours=tz_offset_hours,
+        public_base_url=public_base_url,
+        run_view_secret=run_view_secret,
+    )
+    time_label = ctx.time_label
+    _, layout = render_card_layout(event, ctx=ctx)
 
-    header_color = "blue"
-    type_icon_key = "status-info"
-    header_title = _escape_md_inline(event.title)
-    headline = _escape_md_inline(event.summary)
-    source_label = event.source_id
+    header_color = layout.header_color or "blue"
+    type_icon_key = layout.type_icon_key or "status-info"
+    header_title = _escape_md_inline(layout.header_title) or _escape_md_inline(event.title)
+    headline = _escape_md_inline(layout.headline) or _escape_md_inline(event.summary)
+    source_label = layout.source_label or event.source_id
     # Each slot: (lucide_key, 2-char label, value)
-    grid_items: list[tuple[str, str, str]] = []
-    detail_item: tuple[str, str, str] = ("", "", "")
+    grid_items: list[tuple[str, str, str]] = list(layout.grid_items)
+    detail_item: tuple[str, str, str] = layout.detail_item
     # Each button: (label <= 4 chars, pc_url, mobile_url, lucide_btn_key)
-    buttons: list[tuple[str, str, str, str]] = []
-
-    if event.event_type in ("deploy.succeeded", "deploy.failed"):
-        is_ok = event.event_type == "deploy.succeeded"
-        header_color = "green" if is_ok else "red"
-        type_icon_key = "status-ok" if is_ok else "status-err"
-        display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
-        branch = str(event.meta.get("branch") or "-")
-        attempt = event.meta.get("run_attempt")
-        commit_sha = str(event.meta.get("commit_sha") or "-")
-        commit_msg = _escape_md_inline(str(event.meta.get("commit_message") or ""))
-        actor = str(event.meta.get("actor") or "-")
-        conclusion = str(event.meta.get("conclusion") or "")
-        duration_sec = event.meta.get("duration_seconds")
-        duration_text = f"{int(duration_sec)}s" if isinstance(duration_sec, (int, float)) and duration_sec >= 0 else "-"
-
-        header_title = f"{display_name} {'部署成功' if is_ok else '部署失败'}"
-        headline = commit_msg or (f"{display_name} 生产部署已完成" if is_ok else f"{display_name} 部署失败（{conclusion}）")
-        source_label = "GitHub Actions"
-
-        grid_items = [
-            ("cat-branch", "分支", branch),
-            ("cat-env", "环境", event.environment),
-            ("cat-commit", "提交", commit_sha),
-            ("cat-clock", "耗时", duration_text if is_ok else (conclusion or duration_text)),
-        ]
-        if attempt and int(attempt) > 1:
-            detail_item = ("cat-user", "触发", f"{actor}（第 {attempt} 次）")
-        elif actor and actor != "-":
-            detail_item = ("cat-user", "触发", actor)
-
-        mobile_run_url = build_mobile_run_url(
-            public_base_url,
-            run_view_secret,
-            str(event.meta.get("repo") or ""),
-            event.meta.get("run_id"),
-            attempt or 1,
-        )
-
-        if is_ok:
-            if event.url:
-                buttons.append(("打开站点", event.url, event.url, "btn-site"))
-            if event.secondary_url:
-                buttons.append(("运行记录", event.secondary_url, mobile_run_url or event.secondary_url, "btn-log"))
-        else:
-            if event.url:
-                buttons.append(("运行记录", event.url, mobile_run_url or event.url, "btn-log"))
-            if event.secondary_url:
-                buttons.append(("打开站点", event.secondary_url, event.secondary_url, "btn-site"))
-
-    elif event.event_type in ("monitor.overdue", "monitor.failed", "monitor.recovered"):
-        is_backup = "backup" in (event.monitor_id or "")
-        monitor_name = str(event.meta.get("monitor_name") or event.title)
-        short_name = monitor_name.replace("Windows -> LumiNAS 备份", "Windows 备份")
-        source_label = "LumiNAS 备份" if is_backup else "定时监控"
-        status_cat = "cat-backup" if is_backup else "cat-layers"
-
-        if event.event_type == "monitor.overdue":
-            header_color = "orange"
-            type_icon_key = "status-warn"
-            header_title = f"{short_name} 逾期"
-            elapsed_h = event.meta.get("elapsed_hours")
-            threshold_h = event.meta.get("threshold_hours")
-            last_ok = event.meta.get("last_success_at")
-            last_ok_short = (
-                format_display_time(parse_iso_datetime(str(last_ok)), tz_offset_hours)[5:16]
-                if last_ok
-                else "无记录"
-            )
-            grid_items = [
-                ("cat-env", "环境", event.environment),
-                (status_cat, "状态", "超过宽限"),
-                ("cat-clock", "上次", last_ok_short),
-                ("cat-clock", "已过", f"{elapsed_h}h / {threshold_h}h" if elapsed_h is not None else "首装逾期"),
-            ]
-            hint = str(event.meta.get("runbook_hint") or "").strip()
-            if hint:
-                detail_item = ("cat-wrench", "排查", hint)
-        elif event.event_type == "monitor.failed":
-            header_color = "red"
-            type_icon_key = "status-err"
-            header_title = f"{short_name} 失败"
-            grid_items = [
-                ("cat-env", "环境", event.environment),
-                (status_cat, "状态", "执行出错"),
-                ("", "", ""),
-                ("", "", ""),
-            ]
-            hint = str(event.meta.get("runbook_hint") or "").strip()
-            if hint:
-                detail_item = ("cat-wrench", "排查", hint)
-        else:
-            header_color = "green"
-            type_icon_key = "status-recover"
-            header_title = f"{short_name} 恢复"
-            prev_state = str(event.meta.get("previous_state") or "异常")
-            downtime_h = event.meta.get("incident_duration_hours")
-            grid_items = [
-                ("cat-env", "环境", event.environment),
-                (status_cat, "状态", "已恢复"),
-                ("cat-layers", "原状", prev_state),
-                ("cat-clock", "持续", f"{downtime_h}h" if downtime_h is not None else "-"),
-            ]
-            if is_backup:
-                detail_item = ("cat-info", "说明", "仅确认最新快照已保存，不含恢复演练校验")
-
-        if event.url:
-            buttons.append(("查看详情", event.url, event.url, "btn-detail"))
-
-    else:
-        style_map = {
-            "info": ("blue", "status-info"),
-            "warning": ("orange", "status-warn"),
-            "error": ("red", "status-err"),
-            "recovery": ("green", "status-ok"),
-        }
-        header_color, type_icon_key = style_map.get(event.severity, ("blue", "status-info"))
-        header_title = _escape_md_inline(event.title)
-        source_label = event.source_id
-        grid_items = [
-            ("cat-source", "来源", event.source_id),
-            ("cat-env", "环境", event.environment),
-            ("cat-layers", "类型", event.event_type),
-            ("cat-info", "级别", event.severity),
-        ]
-        if event.url:
-            buttons.append(("查看详情", event.url, event.url, "btn-detail"))
-        if event.secondary_url:
-            buttons.append(("关联入口", event.secondary_url, event.secondary_url, "btn-link"))
+    buttons: list[tuple[str, str, str, str]] = list(layout.buttons)
 
     while len(grid_items) < 4:
         grid_items.append(("", "", ""))
