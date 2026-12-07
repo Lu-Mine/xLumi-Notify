@@ -1505,7 +1505,7 @@ WIDE_PREFER_TOOLS = frozenset({"list_projects", "read_wiki_doc", "get_notify_sta
 
 
 class ChatCardSession:
-    """Manages a single DingTalk AI streaming chat card lifecycle with throttled updates."""
+    """Manages a single DingTalk AI streaming chat card lifecycle with non-blocking coalesced updates."""
 
     def __init__(
         self,
@@ -1514,10 +1514,11 @@ class ChatCardSession:
         config: DingTalkConfig,
         user_id: str,
         template_id: str,
-        throttle_seconds: float = 0.2,
-        min_chars: int = 80,
+        throttle_seconds: float = 0.5,
+        min_chars: int = 0,
         promote_delay_seconds: float = 0.45,
         has_webhook_fallback: bool = False,
+        async_stream: bool = True,
         monotonic_fn: Callable[[], float] | None = None,
         icon_base_url: str = DEFAULT_ICON_BASE_URL,
     ) -> None:
@@ -1526,9 +1527,10 @@ class ChatCardSession:
         self._user_id = user_id
         self._template_id = template_id
         self._throttle_seconds = max(0.0, throttle_seconds)
-        self._min_chars = max(1, min_chars)
+        self._min_chars = max(0, min_chars)
         self._promote_delay_seconds = max(0.0, promote_delay_seconds)
         self._has_webhook_fallback = has_webhook_fallback
+        self._async_stream = async_stream
         self._monotonic = monotonic_fn or time.monotonic
         self._icon_base_url = icon_base_url.rstrip("/")
 
@@ -1546,6 +1548,13 @@ class ChatCardSession:
         self._last_sent_text = ""
         # (priority, label, url, icon_key)
         self._action: tuple[int, str, str, str] | None = None
+
+        # Non-blocking coalescing background flusher state
+        self._state_lock = threading.Lock()
+        self._pending_raw: str | None = None
+        self._closing = False
+        self._wake = threading.Event()
+        self._flusher_thread: threading.Thread | None = None
 
     @property
     def has_action(self) -> bool:
@@ -1668,7 +1677,61 @@ class ChatCardSession:
             "action_icon_d": f"{self._icon_base_url}/{icon_key}-dark.png?v={ICON_ASSET_VERSION}",
         }
 
-    def push_text(self, full_text: str) -> None:
+    def _ensure_flusher_started(self) -> None:
+        if not self._async_stream:
+            return
+        with self._state_lock:
+            if self._flusher_thread is not None or self._closing:
+                return
+            t = threading.Thread(
+                target=self._flusher_loop,
+                name="xlumi-card-stream",
+                daemon=True,
+            )
+            self._flusher_thread = t
+            t.start()
+
+    def _stop_flusher(self) -> None:
+        with self._state_lock:
+            self._closing = True
+            self._pending_raw = None
+            t = self._flusher_thread
+        self._wake.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5.0)
+
+    def _flusher_loop(self) -> None:
+        while True:
+            self._wake.wait(timeout=0.1)
+            self._wake.clear()
+            with self._state_lock:
+                if self._closing:
+                    return
+                raw = self._pending_raw
+            if not raw:
+                continue
+            now = self._monotonic()
+            # Wait briefly before very first flush so fast LLM bursts finish in 1 shot without queued typing lag
+            if not self.has_streamed:
+                first_ts = self._first_delta_ts or now
+                wait_left = self._promote_delay_seconds - (now - first_ts)
+                if wait_left > 0.01:
+                    self._wake.wait(timeout=min(wait_left, 0.15))
+                    continue
+            else:
+                wait_left = self._throttle_seconds - (now - self._last_flush_ts)
+                if wait_left > 0.01:
+                    self._wake.wait(timeout=min(wait_left, 0.15))
+                    continue
+            with self._state_lock:
+                if self._closing:
+                    return
+                latest = self._pending_raw
+                self._pending_raw = None
+            if latest:
+                self._flush_text_sync(latest, force_time_check=False)
+
+    def _flush_text_sync(self, full_text: str, *, force_time_check: bool = True) -> None:
         if self.start_failed or not full_text or not full_text.strip():
             return
         fixed = sanitize_streaming_markdown(full_text)
@@ -1679,8 +1742,6 @@ class ChatCardSession:
         if not self.started:
             if self._first_delta_ts is None:
                 self._first_delta_ts = now
-            # If we have a webhook fallback for short plain text replies, keep buffering briefly
-            # until content clearly needs rich/long AI Card streaming or exceeds promote delay.
             if self._has_webhook_fallback and not self._prefer_wide:
                 if is_short_plain_reply(full_text) and (now - self._first_delta_ts) < self._promote_delay_seconds:
                     return
@@ -1692,7 +1753,7 @@ class ChatCardSession:
             if self._first_delta_ts is None:
                 self._first_delta_ts = now
             want_wide = self._wide_layout or self._prefer_wide or needs_wide_card_layout(fixed)
-            if not want_wide and (now - self._first_delta_ts) < 0.35:
+            if force_time_check and not want_wide and (now - self._first_delta_ts) < 0.35:
                 return
 
             self.flow_status = AI_CARD_STATUS_INPUTING
@@ -1725,10 +1786,11 @@ class ChatCardSession:
 
         if fixed == self._last_sent_text:
             return
-        elapsed = now - self._last_flush_ts
-        delta_chars = len(fixed) - len(self._last_sent_text)
-        if elapsed < self._throttle_seconds and delta_chars < self._min_chars:
-            return
+        if force_time_check:
+            elapsed = now - self._last_flush_ts
+            delta_chars = len(fixed) - len(self._last_sent_text)
+            if elapsed < self._throttle_seconds and (self._min_chars <= 0 or delta_chars < self._min_chars):
+                return
 
         try:
             self._cloud.stream_chat_card(
@@ -1742,7 +1804,23 @@ class ChatCardSession:
         except Exception as exc:
             logger.warning("Failed chat card streaming update (%s): %s", self.out_track_id, exc)
 
+    def push_text(self, full_text: str) -> None:
+        if self.start_failed or not full_text or not full_text.strip():
+            return
+        if not self._async_stream:
+            self._flush_text_sync(full_text, force_time_check=True)
+            return
+        with self._state_lock:
+            if self._closing:
+                return
+            if self._first_delta_ts is None:
+                self._first_delta_ts = self._monotonic()
+            self._pending_raw = full_text
+        self._ensure_flusher_started()
+        self._wake.set()
+
     def finish(self, final_text: str) -> None:
+        self._stop_flusher()
         if not self.started:
             return
         fixed = normalize_chat_markdown(final_text.strip() or "（无文本回复）")
@@ -1784,6 +1862,7 @@ class ChatCardSession:
         self.flow_status = AI_CARD_STATUS_FINISHED
 
     def fail(self, error_text: str) -> None:
+        self._stop_flusher()
         if not self.started:
             return
         cleaned = (error_text or "处理回复时发生异常，请稍后重试。").strip()[:300]
@@ -1828,8 +1907,9 @@ class BotChatHandler:
         reply_fn: Callable[[str, str], tuple[int, str]] | None = None,
         max_history_messages: int = 20,
         session_ttl_seconds: float = 1800.0,
-        stream_throttle_seconds: float = 0.2,
-        stream_min_chars: int = 80,
+        stream_throttle_seconds: float = 0.5,
+        stream_min_chars: int = 0,
+        async_card_stream: bool | None = None,
         monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
@@ -1850,6 +1930,7 @@ class BotChatHandler:
         self._session_ttl_seconds = session_ttl_seconds
         self._stream_throttle_seconds = stream_throttle_seconds
         self._stream_min_chars = stream_min_chars
+        self._async_card_stream = (monotonic_fn is None) if async_card_stream is None else bool(async_card_stream)
         self._monotonic = monotonic_fn or time.monotonic
         self._lock = threading.Lock()
         self._seen_msg_ids: collections.deque[str] = collections.deque(maxlen=256)
@@ -2127,6 +2208,7 @@ class BotChatHandler:
                     throttle_seconds=self._stream_throttle_seconds,
                     min_chars=self._stream_min_chars,
                     has_webhook_fallback=bool(session_webhook),
+                    async_stream=self._async_card_stream,
                     monotonic_fn=self._monotonic,
                 )
 
@@ -2136,6 +2218,8 @@ class BotChatHandler:
                     user_text,
                     card=card,
                 )
+                if card is not None:
+                    card._stop_flusher()
                 if card is not None and card.started:
                     if is_error:
                         card.fail(reply)
