@@ -9,11 +9,10 @@ import logging
 import signal
 import threading
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .events import AuthError, ForbiddenError, ValidationError, authenticate_admin
 from .monitor import MonitorNotFoundError, UnsupportedMonitorEventError
-from .projects import ProjectNotFoundError
 from .worker import NotifyEngine
 
 
@@ -109,25 +108,6 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.server.engine.get_status_payload(limit=limit))
             return
 
-        if route == "/api/v1/projects":
-            qs = parse_qs(parsed.query)
-            category = qs.get("category", [""])[0].strip() or None
-            status_filter = qs.get("status", [""])[0].strip() or None
-            try:
-                status_code, resp = self.server.engine.handle_project_list(
-                    headers=self._headers_lower(),
-                    category=category,
-                    status=status_filter,
-                )
-            except AuthError as exc:
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "detail": str(exc)})
-                return
-            except ForbiddenError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
-                return
-            self._send_json(status_code, resp)
-            return
-
         if route.startswith("/r/") and len(route) > 3:
             token = route[3:].strip("/")
             if "/" not in token:
@@ -210,76 +190,6 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
 
             self._send_json(status_code, resp)
             return
-
-        if route == "/api/v1/projects":
-            raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
-            if raw_body is None:
-                return
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                return
-            try:
-                status_code, resp = self.server.engine.handle_project_register(
-                    headers=headers,
-                    payload=payload,
-                )
-            except AuthError as exc:
-                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "detail": str(exc)})
-                return
-            except ForbiddenError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
-                return
-            except ValidationError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)})
-                return
-            except Exception:
-                logger.exception("Unexpected error in POST /api/v1/projects")
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"})
-                return
-            self._send_json(status_code, resp)
-            return
-
-        if route.startswith("/api/v1/projects/") and route.endswith("/touch"):
-            raw_id = route[len("/api/v1/projects/") : -len("/touch")]
-            if raw_id and "/" not in raw_id:
-                project_id = unquote(raw_id)
-                raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
-                if raw_body is None:
-                    return
-                if not raw_body.strip():
-                    payload = {}
-                else:
-                    try:
-                        payload = json.loads(raw_body.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                        return
-                try:
-                    status_code, resp = self.server.engine.handle_project_touch(
-                        headers=headers,
-                        project_id=project_id,
-                        payload=payload,
-                    )
-                except AuthError as exc:
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "detail": str(exc)})
-                    return
-                except ForbiddenError as exc:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
-                    return
-                except ValidationError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)})
-                    return
-                except ProjectNotFoundError as exc:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "project_not_found", "detail": str(exc)})
-                    return
-                except Exception:
-                    logger.exception("Unexpected error in POST /api/v1/projects/{id}/touch")
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"})
-                    return
-                self._send_json(status_code, resp)
-                return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 

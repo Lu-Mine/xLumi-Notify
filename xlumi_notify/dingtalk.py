@@ -789,34 +789,35 @@ def classify_dingtalk_card_response(http_status: int, raw_body: bytes) -> SendOu
     return classify_dingtalk_openapi_response(http_status, raw_body, target_user_ids=())
 
 
-class AppOToDingTalkSender:
-    """DingTalk Enterprise Internal App 1-on-1 robot sender (no group required).
-
-    Uses:
-    - POST {api_base}/v1.0/oauth2/accessToken
-    - POST {api_base}/v1.0/robot/oToMessages/batchSend (msgKey=sampleMarkdown)
-    """
+class DingTalkTokenManager:
+    """Thread-safe DingTalk Enterprise Internal App accessToken cache (/v1.0/oauth2/accessToken)."""
 
     def __init__(self, config: DingTalkConfig, clock: Clock) -> None:
-        if not config.app_key or not config.app_secret:
-            raise ValueError("AppOToDingTalkSender requires config.app_key and config.app_secret")
-        if not config.oto_user_ids:
-            raise ValueError("AppOToDingTalkSender requires config.oto_user_ids")
         self._config = config
         self._clock = clock
-        self._token_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._cached_token: str | None = None
-        self._token_expires_mono: float = 0.0
+        self._expires_mono: float = 0.0
 
-    def _invalidate_token(self) -> None:
-        with self._token_lock:
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._config.app_key and self._config.app_secret)
+
+    def invalidate(self) -> None:
+        with self._lock:
             self._cached_token = None
-            self._token_expires_mono = 0.0
+            self._expires_mono = 0.0
 
-    def _get_access_token(self, *, force_refresh: bool = False) -> tuple[str | None, SendOutcome | None]:
-        with self._token_lock:
+    def get_access_token(self, *, force_refresh: bool = False) -> tuple[str | None, SendOutcome | None]:
+        if not self._config.app_key or not self._config.app_secret:
+            return None, SendOutcome(
+                ok=False,
+                retryable=False,
+                errmsg="DINGTALK_APP_KEY and DINGTALK_APP_SECRET are not configured",
+            )
+        with self._lock:
             now_mono = self._clock.monotonic()
-            if not force_refresh and self._cached_token and now_mono < (self._token_expires_mono - 60.0):
+            if not force_refresh and self._cached_token and now_mono < (self._expires_mono - 60.0):
                 return self._cached_token, None
 
             url = f"{self._config.api_base.rstrip('/')}/v1.0/oauth2/accessToken"
@@ -869,8 +870,38 @@ class AppOToDingTalkSender:
                 )
 
             self._cached_token = token
-            self._token_expires_mono = self._clock.monotonic() + max(120, expire_in)
+            self._expires_mono = self._clock.monotonic() + max(120, expire_in)
             return token, None
+
+
+class AppOToDingTalkSender:
+    """DingTalk Enterprise Internal App 1-on-1 robot sender (no group required).
+
+    Uses:
+    - POST {api_base}/v1.0/oauth2/accessToken
+    - POST {api_base}/v1.0/robot/oToMessages/batchSend (msgKey=sampleMarkdown)
+    """
+
+    def __init__(
+        self,
+        config: DingTalkConfig,
+        clock: Clock,
+        *,
+        token_manager: DingTalkTokenManager | None = None,
+    ) -> None:
+        if not config.app_key or not config.app_secret:
+            raise ValueError("AppOToDingTalkSender requires config.app_key and config.app_secret")
+        if not config.oto_user_ids:
+            raise ValueError("AppOToDingTalkSender requires config.oto_user_ids")
+        self._config = config
+        self._clock = clock
+        self.token_manager = token_manager or DingTalkTokenManager(config, clock)
+
+    def _invalidate_token(self) -> None:
+        self.token_manager.invalidate()
+
+    def _get_access_token(self, *, force_refresh: bool = False) -> tuple[str | None, SendOutcome | None]:
+        return self.token_manager.get_access_token(force_refresh=force_refresh)
 
     def _post_oto(self, token: str, payload: dict[str, Any]) -> tuple[int | None, bytes, SendOutcome | None]:
         md = payload.get("markdown") if isinstance(payload.get("markdown"), dict) else {}

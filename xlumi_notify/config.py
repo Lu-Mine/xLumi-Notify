@@ -215,6 +215,9 @@ def load_config(
     card_template_id = _env_str("DINGTALK_CARD_TEMPLATE_ID") or None
     card_callback_route_key = _env_str("DINGTALK_CARD_CALLBACK_ROUTE_KEY") or None
     card_callback_secret = _env_str("DINGTALK_CARD_CALLBACK_SECRET") or None
+    projects_base_id = _env_str("DINGTALK_PROJECTS_BASE_ID")
+    projects_sheet_id = _env_str("DINGTALK_PROJECTS_SHEET_ID")
+    operator_union_id = _env_str("DINGTALK_OPERATOR_UNION_ID")
     api_base = _env_str("DINGTALK_API_BASE", "https://api.dingtalk.com").rstrip("/")
     at_on_error = _env_str("DINGTALK_AT_ON_ERROR", "none").lower()
     if at_on_error not in ("none", "all", "mobiles", "user_ids"):
@@ -252,6 +255,9 @@ def load_config(
         card_template_id=card_template_id,
         card_callback_route_key=card_callback_route_key,
         card_callback_secret=card_callback_secret,
+        projects_base_id=projects_base_id,
+        projects_sheet_id=projects_sheet_id,
+        operator_union_id=operator_union_id,
         api_base=api_base,
         mock_log_path=_env_str("DINGTALK_MOCK_LOG", default_mock_log),
         timeout_seconds=_env_float("DINGTALK_TIMEOUT_SECONDS", 10.0),

@@ -8,7 +8,7 @@ import logging
 import threading
 from typing import Any
 
-from .bot_chat import BotChatHandler
+from .bot_chat import BotChatHandler, DingTalkCloudClient
 from .bot_stream import DingTalkStreamRunner
 from .card_callback import (
     build_card_callback_response,
@@ -19,7 +19,9 @@ from .card_callback import (
 from .clock import Clock, SystemClock, format_iso_datetime
 from .db import NotifyStore
 from .dingtalk import (
+    AppOToDingTalkSender,
     DingTalkSender,
+    DingTalkTokenManager,
     SlidingWindowRateLimiter,
     create_sender,
     render_dingtalk_payload,
@@ -31,12 +33,6 @@ from .events import (
 from .github import parse_github_webhook, verify_github_signature
 from .models import AppConfig, IngestResult, NormalizedEvent
 from .monitor import evaluate_monitors, process_monitor_event
-from .projects import (
-    ProjectNotFoundError,
-    authenticate_project_caller,
-    parse_project_register,
-    parse_project_touch,
-)
 from .run_view import (
     GitHubRunClient,
     find_repo_rule,
@@ -71,27 +67,21 @@ class NotifyEngine:
             private_key_path=config.github_app_private_key_path,
             installation_id=config.github_app_installation_id,
         )
+        token_manager = (
+            self.sender.token_manager
+            if isinstance(self.sender, AppOToDingTalkSender)
+            else DingTalkTokenManager(config.dingtalk, self.clock)
+        )
+        self.dingtalk_cloud = DingTalkCloudClient(
+            config=config.dingtalk,
+            clock=self.clock,
+            token_manager=token_manager,
+            tz_offset_hours=config.display_tz_offset_hours,
+        )
         self.bot_chat = BotChatHandler(
             config=config,
             get_status_fn=lambda limit: self.get_status_payload(limit=limit),
-            list_projects_fn=lambda category, status: self.store.list_projects(category=category, status=status),
-            upsert_project_fn=lambda data: self.store.upsert_project(
-                project_id=data["project_id"],
-                name=data["name"],
-                path=data["path"],
-                category=data["category"],
-                truth_mode=data["truth_mode"],
-                status=data["status"],
-                todo_prefix=data["todo_prefix"],
-                note=data["note"],
-                now=self.clock.now(),
-            ),
-            touch_project_fn=lambda pid, note, status: self.store.touch_project(
-                pid,
-                note=note,
-                status=status,
-                now=self.clock.now(),
-            ),
+            cloud_client=self.dingtalk_cloud,
         )
 
         self._wake_event = threading.Event()
@@ -238,75 +228,6 @@ class NotifyEngine:
                 "reason": result.reason,
                 "monitor_state": result.monitor_state,
                 "event_key": event.event_key,
-            },
-        )
-
-    def handle_project_register(
-        self,
-        *,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-    ) -> tuple[int, dict[str, Any]]:
-        authenticate_project_caller(headers, self.config)
-        data = parse_project_register(payload)
-        project, created = self.store.upsert_project(
-            project_id=data["project_id"],
-            name=data["name"],
-            path=data["path"],
-            category=data["category"],
-            truth_mode=data["truth_mode"],
-            status=data["status"],
-            todo_prefix=data["todo_prefix"],
-            note=data["note"],
-            now=self.clock.now(),
-        )
-        return (
-            200,
-            {
-                "status": "created" if created else "updated",
-                "project": project,
-            },
-        )
-
-    def handle_project_list(
-        self,
-        *,
-        headers: dict[str, str],
-        category: str | None = None,
-        status: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        authenticate_project_caller(headers, self.config)
-        projects = self.store.list_projects(category=category, status=status)
-        return (
-            200,
-            {
-                "count": len(projects),
-                "projects": projects,
-            },
-        )
-
-    def handle_project_touch(
-        self,
-        *,
-        headers: dict[str, str],
-        project_id: str,
-        payload: dict[str, Any],
-    ) -> tuple[int, dict[str, Any]]:
-        authenticate_project_caller(headers, self.config)
-        data = parse_project_touch(project_id, payload)
-        project = self.store.touch_project(
-            data["project_id"],
-            note=data["note"],
-            status=data["status"],
-            now=self.clock.now(),
-        )
-        if project is None:
-            raise ProjectNotFoundError(f"Project {data['project_id']!r} not found")
-        return (
-            200,
-            {
-                "status": "touched",
-                "project": project,
             },
         )
 

@@ -50,6 +50,9 @@ class DingTalkConfig:
     card_template_id: str | None = None
     card_callback_route_key: str | None = None
     card_callback_secret: str | None = None
+    projects_base_id: str = ""
+    projects_sheet_id: str = ""
+    operator_union_id: str = ""
     api_base: str = "https://api.dingtalk.com"
     mock_log_path: str = "data/mock-dingtalk.jsonl"
     timeout_seconds: float = 10.0
