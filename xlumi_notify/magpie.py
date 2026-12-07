@@ -253,7 +253,6 @@ def poll_magpie_usage(
             url=cfg.action_url,
             meta={
                 "project_id": "magpie",
-                "window_seconds": int(cfg.poll_seconds),
                 "window": window,
                 "calls": delta.calls,
                 "effective_calls": delta.effective_calls,
@@ -263,7 +262,6 @@ def poll_magpie_usage(
                 "cost": round(delta.cost, 4),
                 "top_sources": sources,
                 "threshold": round(cfg.error_rate_threshold, 4),
-                "min_errors": cfg.min_errors,
             },
         )
 
@@ -284,7 +282,6 @@ def poll_magpie_usage(
             url=cfg.action_url,
             meta={
                 "project_id": "magpie",
-                "window_seconds": int(cfg.poll_seconds),
                 "window": window,
                 "calls": delta.calls,
                 "effective_calls": delta.effective_calls,
@@ -294,7 +291,6 @@ def poll_magpie_usage(
                 "cost": round(delta.cost, 4),
                 "top_sources": _summarize_failures(delta),
                 "threshold": round(cfg.error_rate_threshold, 4),
-                "min_errors": cfg.min_errors,
             },
         )
 
