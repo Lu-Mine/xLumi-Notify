@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 from .bot_chat import BotChatHandler
+from .bot_stream import DingTalkStreamRunner
 from .card_callback import (
     build_card_callback_response,
     build_expanded_detail_text,
@@ -96,6 +97,20 @@ class NotifyEngine:
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
+        self._stream_runner: DingTalkStreamRunner | None = None
+        if (
+            config.dingtalk.mode == "app_oto"
+            and config.dingtalk.app_key
+            and config.dingtalk.app_secret
+            and config.llm_base_url
+            and config.llm_api_key
+        ):
+            self._stream_runner = DingTalkStreamRunner(
+                api_base=config.dingtalk.api_base,
+                client_id=config.dingtalk.app_key,
+                client_secret=config.dingtalk.app_secret,
+                on_bot_message=lambda payload: self.bot_chat.handle_stream_message(payload, background=True),
+            )
 
         # Startup recovery & monitor registration (preserves live monitor state across restarts).
         recovered = self.store.recover_inflight_deliveries(self.clock.now())
@@ -111,6 +126,8 @@ class NotifyEngine:
         self._wake_event.set()
 
     def start_worker(self) -> None:
+        if self._stream_runner is not None:
+            self._stream_runner.start()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
         self._stop_event.clear()
@@ -122,6 +139,8 @@ class NotifyEngine:
         self._worker_thread.start()
 
     def stop_worker(self, timeout: float = 5.0) -> None:
+        if self._stream_runner is not None:
+            self._stream_runner.stop()
         self._stop_event.set()
         self._wake_event.set()
         if self._worker_thread is not None and self._worker_thread.is_alive():

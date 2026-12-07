@@ -395,30 +395,13 @@ class BotChatHandler:
         self._save_history(user_id, new_history)
         return reply_text
 
-    def handle_callback(
+    def handle_stream_message(
         self,
+        payload: dict[str, Any],
         *,
-        headers: dict[str, str],
-        raw_body: bytes,
         background: bool = True,
     ) -> tuple[int, dict[str, Any]]:
-        """Validate DingTalk robot callback and dispatch async LLM reply."""
-        app_secret = self.config.dingtalk.app_secret
-        if not app_secret:
-            return (503, {"error": "bot_callback_not_configured"})
-
-        ts = headers.get("timestamp")
-        sign = headers.get("sign")
-        if not verify_bot_callback_signature(app_secret, ts, sign):
-            return (401, {"error": "invalid_signature"})
-
-        try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return (400, {"error": "invalid_json"})
-        if not isinstance(payload, dict):
-            return (400, {"error": "invalid_json_object"})
-
+        """Handle a parsed DingTalk Stream bot message payload."""
         sender_staff_id = str(payload.get("senderStaffId") or "").strip()
         allowed = set(self.config.dingtalk.oto_user_ids)
         if allowed and sender_staff_id not in allowed:
@@ -446,3 +429,29 @@ class BotChatHandler:
         else:
             _run()
         return (200, {"ok": True})
+
+    def handle_callback(
+        self,
+        *,
+        headers: dict[str, str],
+        raw_body: bytes,
+        background: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        """Validate DingTalk robot callback and dispatch async LLM reply."""
+        app_secret = self.config.dingtalk.app_secret
+        if not app_secret:
+            return (503, {"error": "bot_callback_not_configured"})
+
+        ts = headers.get("timestamp")
+        sign = headers.get("sign")
+        if not verify_bot_callback_signature(app_secret, ts, sign):
+            return (401, {"error": "invalid_signature"})
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return (400, {"error": "invalid_json"})
+        if not isinstance(payload, dict):
+            return (400, {"error": "invalid_json_object"})
+
+        return self.handle_stream_message(payload, background=background)
