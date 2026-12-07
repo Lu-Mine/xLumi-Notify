@@ -995,6 +995,9 @@ class DingTalkCloudClient:
             "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
             "imRobotOpenSpaceModel": {
                 "supportForward": True,
+                "notification": {
+                    "notificationOff": True,
+                },
             },
             "imRobotOpenDeliverModel": {
                 "spaceType": "IM_ROBOT",
@@ -1609,16 +1612,24 @@ class ChatCardSession:
         if not self.started:
             return
         fixed = normalize_chat_markdown(final_text.strip() or "（无文本回复）")
-        if self.has_streamed:
+        if not self.has_streamed:
             try:
-                self._cloud.stream_chat_card(
+                self._cloud.update_chat_card(
                     out_track_id=self.out_track_id,
-                    content=fixed,
-                    is_finalize=True,
-                    is_error=False,
+                    card_params={"flowStatus": AI_CARD_STATUS_INPUTING},
                 )
             except Exception as exc:
-                logger.warning("Failed to finalize streaming channel (%s): %s", self.out_track_id, exc)
+                logger.warning("Failed to switch chat card to INPUTING before finalize (%s): %s", self.out_track_id, exc)
+        try:
+            self._cloud.stream_chat_card(
+                out_track_id=self.out_track_id,
+                content=fixed,
+                is_finalize=True,
+                is_error=False,
+            )
+            self.has_streamed = True
+        except Exception as exc:
+            logger.warning("Failed to finalize streaming channel (%s): %s", self.out_track_id, exc)
 
         summary_text = _summarize_reply(fixed)
         last_msg_i18n = json.dumps({"ZH_CN": summary_text, "zh_CN": summary_text}, ensure_ascii=False)
@@ -1831,6 +1842,10 @@ class BotChatHandler:
             )
         return self._llm.complete(messages, tools=BOT_TOOL_DEFINITIONS)
 
+    @staticmethod
+    def _is_reset_command(text: str) -> bool:
+        return text.strip().lower() in ("/reset", "/clear", "清空对话", "重置对话")
+
     def _run_chat_turn(
         self,
         user_id: str,
@@ -1840,7 +1855,7 @@ class BotChatHandler:
     ) -> tuple[str, bool]:
         """Run multi-step tool-calling chat completion. Returns (reply_text, is_error)."""
         cleaned = user_text.strip()
-        if cleaned in ("/reset", "/clear", "清空对话", "重置对话"):
+        if self._is_reset_command(cleaned):
             self._clear_history(user_id)
             return ("已清空当前对话上下文。", False)
 
@@ -1933,12 +1948,29 @@ class BotChatHandler:
         session_webhook = str(payload.get("sessionWebhook") or "").strip()
         user_text = extract_user_text(payload)
         template_id = (self.config.dingtalk.chat_card_template_id or "").strip()
+        logger.info(
+            "Bot chat inbound msgId=%s msgtype=%s len=%d has_webhook=%s",
+            msg_id or "-",
+            str(payload.get("msgtype") or ""),
+            len(user_text),
+            bool(session_webhook),
+        )
         if not user_text or (not template_id and not session_webhook):
             return (200, {"ok": True, "ignored": True})
 
         target_user_id = sender_staff_id or (self.config.dingtalk.oto_user_ids[0] if self.config.dingtalk.oto_user_ids else "")
+        is_reset_cmd = self._is_reset_command(user_text)
 
         def _run() -> None:
+            if is_reset_cmd:
+                self._clear_history(sender_staff_id or "default")
+                if session_webhook:
+                    try:
+                        self._reply_fn(session_webhook, "已清空当前对话上下文。")
+                        return
+                    except Exception as exc:
+                        logger.warning("Failed to send /reset reply via sessionWebhook: %s", exc)
+
             card: ChatCardSession | None = None
             if template_id and target_user_id:
                 candidate = ChatCardSession(

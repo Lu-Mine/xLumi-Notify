@@ -698,7 +698,9 @@ class TestStreamingAICard(unittest.TestCase):
             self.assertEqual(init_params["status_text"], "正在思考…")
             self.assertEqual(init_params["autoLayout"], "true")
             self.assertEqual(json.loads(init_params["config"]), {"autoLayout": True})
-            self.assertNotIn("lastMessageI18n", card_calls[0]["body"]["imRobotOpenSpaceModel"])
+            space_model = card_calls[0]["body"]["imRobotOpenSpaceModel"]
+            self.assertNotIn("lastMessageI18n", space_model)
+            self.assertEqual(space_model.get("notification"), {"notificationOff": True})
 
             # 2) Tool status updates occurred during PROCESSING
             status_updates = [
@@ -893,6 +895,75 @@ class TestStreamingAICard(unittest.TestCase):
         )
         self.assertEqual(len(fallback_replies), 1)
         self.assertEqual(fallback_replies[0][1], "回退成功")
+
+    def test_reset_command_with_chat_card_enabled(self) -> None:
+        recorded_http: list[dict[str, Any]] = []
+
+        def _fake_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+            timeout: float,
+        ) -> tuple[int, dict[str, Any]]:
+            recorded_http.append({"method": method, "url": url, "body": body})
+            return (200, {"success": True})
+
+        cfg = AppConfig(
+            dingtalk=DingTalkConfig(
+                mode="app_oto",
+                app_key="app-k",
+                app_secret="app-s",
+                oto_user_ids=("owner1",),
+                chat_card_template_id="chat-tpl-001.schema",
+                operator_union_id="union-1",
+            ),
+        )
+        cloud = DingTalkCloudClient(cfg.dingtalk, clock=FakeClock(), token_manager=_FakeTokenManager(), http_fn=_fake_http)
+        webhook_replies: list[tuple[str, str]] = []
+        handler = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=_FakeStreamingLLM([]),
+            reply_fn=lambda u, t: (webhook_replies.append((u, t)) or (200, "{}")),
+        )
+        handler._save_history("owner1", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+
+        # With sessionWebhook: instant reply via sessionWebhook without creating a blank streaming card
+        code, _ = handler.handle_stream_message(
+            {
+                "msgId": "m-reset-1",
+                "msgtype": "text",
+                "text": {"content": " /RESET "},
+                "senderStaffId": "owner1",
+                "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc",
+            },
+            background=False,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(handler._get_history("owner1"), [])
+        self.assertEqual(len(webhook_replies), 1)
+        self.assertIn("已清空", webhook_replies[0][1])
+        self.assertEqual(recorded_http, [])
+
+        # Without sessionWebhook (card-only fallback): ensures INPUTING + streaming(isFinalize=True) + FINISHED
+        code2, _ = handler.handle_stream_message(
+            {
+                "msgId": "m-reset-2",
+                "msgtype": "text",
+                "text": {"content": "/clear"},
+                "senderStaffId": "owner1",
+            },
+            background=False,
+        )
+        self.assertEqual(code2, 200)
+        stream_calls = [c for c in recorded_http if c["url"].endswith("/v1.0/card/streaming")]
+        self.assertEqual(len(stream_calls), 1)
+        self.assertTrue(stream_calls[0]["body"]["isFinalize"])
+        self.assertIn("已清空", stream_calls[0]["body"]["content"])
+        final_params = [c for c in recorded_http if c["url"].endswith("/v1.0/card/instances")][-1]["body"]["cardData"]["cardParamMap"]
+        self.assertEqual(final_params["flowStatus"], AI_CARD_STATUS_FINISHED)
 
 
 if __name__ == "__main__":
