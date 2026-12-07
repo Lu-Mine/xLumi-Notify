@@ -50,6 +50,11 @@ TOOL_STATUS_HINTS: dict[str, str] = {
 
 _TABLE_DIVIDER_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|?\s*:?-+:?\s*)+\|?\s*$")
 _TABLE_ROW_RE = re.compile(r"^\s*\|?.*\|.*\|?\s*$")
+_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*#*\s*$")
+_TRAILING_INCOMPLETE_TAG_RE = re.compile(r"<[a-zA-Z/][^>\n]*$")
+_TRAILING_INCOMPLETE_LINK_RE = re.compile(r"\[([^\]\n]+)\]\([^)\n]*$")
+_OPEN_FONT_RE = re.compile(r"<font\b[^>]*>", re.IGNORECASE)
+_CLOSE_FONT_RE = re.compile(r"</font\s*>", re.IGNORECASE)
 
 BOT_SYSTEM_PROMPT = (
     "你是 Lumi，运行在主人个人 ECS 上的运维与个人工作台助手，通过钉钉单聊服务。"
@@ -60,11 +65,11 @@ BOT_SYSTEM_PROMPT = (
     "- 涉及项目设计规范、架构方案、历史排障复盘或运维手册时，调用钉钉知识库只读工具（list_wiki_docs / read_wiki_doc）查阅「项目文档」知识库；\n"
     "- 涉及待办任务时，调用钉钉待办工具（list_todos / create_todo / complete_todo），为具体项目新建待办时标题带上对应的项目前缀（例如 [ETScaper] ...）。\n"
     "- 必须先调用工具获取真实数据，禁止编造状态或文档内容；写操作完成后简述结果。\n"
-    "排版规则：\n"
-    "- 结论先行：先用一句精炼结论或引用块（`>`）交代核心结果，再展开必要细节；\n"
-    "- 结构清晰：按信息类型用 `###` 小节分隔，杜绝大段平铺纯文本；\n"
-    "- 表格呈现：多条项目、监控项、待办或对比信息优先使用标准 Markdown 表格（表格前留一空行），列精简清晰；\n"
-    "- 代码规范：命令、配置片段、报错日志与路径使用带语言标识的代码块（如 ```bash）或行内代码。"
+    "排版与移动端适配规则：\n"
+    "- 结论先行：首行直接用 1-2 句或引用块（`>`）交代核心结论，再给精炼细节；\n"
+    "- 禁止使用 `#` / `##` / `###` 大号标题（手机端字号过大且拉长篇幅），改用加粗短标题（如 `**根因**`、`**修复步骤**`）分隔小节；\n"
+    "- 紧凑表格：多条对照信息用标准 Markdown 表格（表格前空一行），控制在 2-3 列且单元格简短，避免手机端反复折行；字段多时改用 `- **项**：值` 精简列表；\n"
+    "- 代码与标签：命令/配置只贴最关键片段并使用带语言标识的代码块（如 ```bash），禁止输出任何原始 HTML 标签（如 `<br>`、`<font>`）。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -964,15 +969,18 @@ class DingTalkCloudClient:
         out_track_id: str,
         template_id: str,
         status_text: str = "正在思考…",
-        summary: str = "Lumi 正在回复…",
+        summary: str = "Lumi 回复",
     ) -> dict[str, Any]:
         """Deliver an initial AI streaming chat card (flowStatus=PROCESSING) in 1-on-1 robot chat."""
         summary_text = (summary or "Lumi 回复")[:80]
+        auto_layout_cfg = json.dumps({"autoLayout": True}, separators=(",", ":"))
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
             "cardData": {
                 "cardParamMap": {
+                    "config": auto_layout_cfg,
+                    "autoLayout": "true",
                     "flowStatus": AI_CARD_STATUS_PROCESSING,
                     "status_text": status_text[:80],
                     "content": "",
@@ -987,9 +995,6 @@ class DingTalkCloudClient:
             "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
             "imRobotOpenSpaceModel": {
                 "supportForward": True,
-                "lastMessageI18n": {
-                    "ZH_CN": summary_text,
-                },
             },
             "imRobotOpenDeliverModel": {
                 "spaceType": "IM_ROBOT",
@@ -1138,6 +1143,128 @@ def ensure_markdown_table_blank_lines(text: str) -> str:
                 out.append("")
         out.append(line)
     return "\n".join(out)
+
+
+def normalize_chat_markdown(text: str) -> str:
+    """Normalize Markdown for DingTalk mobile & desktop readability (compact headings + valid tables)."""
+    if not text:
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    fence_marker = ""
+    for line in lines:
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence_marker = stripped[:3]
+            out.append(line)
+            continue
+        if in_fence and stripped.startswith(fence_marker):
+            in_fence = False
+            fence_marker = ""
+            out.append(line)
+            continue
+        if not in_fence:
+            m = _HEADING_RE.match(line)
+            if m:
+                heading_body = m.group(1).strip()
+                if heading_body.startswith("**") and heading_body.endswith("**") and len(heading_body) > 4:
+                    out.append(heading_body)
+                else:
+                    out.append(f"**{heading_body}**")
+                continue
+        out.append(line)
+    return ensure_markdown_table_blank_lines("\n".join(out))
+
+
+def sanitize_streaming_markdown(text: str) -> str:
+    """Close/trim incomplete Markdown & HTML fragments on intermediate streaming frames."""
+    normalized = normalize_chat_markdown(text)
+    if not normalized:
+        return normalized
+
+    lines = normalized.split("\n")
+    in_fence = False
+    fence_marker = ""
+    non_fence_chunks: list[str] = []
+    for line in lines:
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence_marker = stripped[:3]
+            continue
+        if in_fence and stripped.startswith(fence_marker):
+            in_fence = False
+            fence_marker = ""
+            continue
+        if not in_fence:
+            non_fence_chunks.append(line)
+
+    if in_fence:
+        # Close the open fenced code block cleanly so raw backticks never leak mid-stream.
+        # Drop an incomplete opening fence line with zero code body only if nothing else exists? No, keep it closed.
+        return f"{normalized}\n{fence_marker}"
+
+    # Outside code fences: hold back an incomplete trailing table header/divider line if prior text exists
+    if len(lines) >= 2:
+        last = lines[-1]
+        prev = lines[-2]
+        last_s = last.strip()
+        prev_is_table = bool(prev.strip()) and ("|" in prev) and bool(_TABLE_ROW_RE.match(prev))
+        if last_s.startswith("|"):
+            # Either partial header (prev not table) or partial divider row
+            if (not prev_is_table) or _TABLE_DIVIDER_RE.match(last) or set(last_s) <= set("|-: "):
+                lines = lines[:-1]
+                normalized = "\n".join(lines)
+
+    # Clean incomplete trailing HTML tag or Markdown link on the last line
+    last_nl = normalized.rfind("\n")
+    prefix = normalized[: last_nl + 1] if last_nl >= 0 else ""
+    tail = normalized[last_nl + 1 :] if last_nl >= 0 else normalized
+
+    tail = _TRAILING_INCOMPLETE_TAG_RE.sub("", tail)
+    tail = _TRAILING_INCOMPLETE_LINK_RE.sub(r"\1", tail)
+
+    # Balance inline code backticks on tail line
+    if tail.count("`") % 2 == 1:
+        if tail.endswith("`"):
+            tail = tail[:-1]
+        else:
+            tail += "`"
+
+    # Balance ** and ~~ outside inline code segments on tail line
+    code_free = re.sub(r"`[^`]*`", "", tail)
+    if code_free.count("**") % 2 == 1:
+        if tail.endswith("**"):
+            tail = tail[:-2]
+        elif tail.endswith("*"):
+            tail = tail[:-1] + "**"
+        else:
+            tail += "**"
+    elif tail.endswith("*") and not tail.endswith("**"):
+        # Avoid flashing a lone first '*' of an upcoming '**'
+        if code_free.count("*") % 2 == 1:
+            tail = tail[:-1]
+
+    code_free = re.sub(r"`[^`]*`", "", tail)
+    if code_free.count("~~") % 2 == 1:
+        if tail.endswith("~~"):
+            tail = tail[:-2]
+        else:
+            tail += "~~"
+    elif tail.endswith("~") and not tail.endswith("~~"):
+        tail = tail[:-1]
+
+    result = prefix + tail
+
+    # Close any unclosed <font> tags outside code fences
+    non_fence_text = "\n".join(non_fence_chunks)
+    unclosed_fonts = len(_OPEN_FONT_RE.findall(non_fence_text)) - len(_CLOSE_FONT_RE.findall(non_fence_text))
+    if unclosed_fonts > 0:
+        result += "</font>" * unclosed_fonts
+
+    return result
 
 
 def _summarize_reply(text: str, *, default: str = "Lumi 回复", max_len: int = 60) -> str:
@@ -1357,7 +1484,7 @@ class ChatCardSession:
             out_track_id=self.out_track_id,
             template_id=self._template_id,
             status_text=status_text,
-            summary="Lumi 正在回复…",
+            summary="Lumi 回复",
         )
         self.started = True
         self.flow_status = AI_CARD_STATUS_PROCESSING
@@ -1431,7 +1558,9 @@ class ChatCardSession:
     def push_text(self, full_text: str) -> None:
         if not self.started or not full_text or not full_text.strip():
             return
-        fixed = ensure_markdown_table_blank_lines(full_text)
+        fixed = sanitize_streaming_markdown(full_text)
+        if not fixed.strip():
+            return
         now = self._monotonic()
 
         if not self.has_streamed:
@@ -1479,7 +1608,7 @@ class ChatCardSession:
     def finish(self, final_text: str) -> None:
         if not self.started:
             return
-        fixed = ensure_markdown_table_blank_lines(final_text.strip() or "（无文本回复）")
+        fixed = normalize_chat_markdown(final_text.strip() or "（无文本回复）")
         if self.has_streamed:
             try:
                 self._cloud.stream_chat_card(
@@ -1491,10 +1620,15 @@ class ChatCardSession:
             except Exception as exc:
                 logger.warning("Failed to finalize streaming channel (%s): %s", self.out_track_id, exc)
 
+        summary_text = _summarize_reply(fixed)
+        last_msg_i18n = json.dumps({"ZH_CN": summary_text, "zh_CN": summary_text}, ensure_ascii=False)
         params = {
+            "config": json.dumps({"autoLayout": True}, separators=(",", ":")),
+            "autoLayout": "true",
             "flowStatus": AI_CARD_STATUS_FINISHED,
             "content": fixed,
-            "summary": _summarize_reply(fixed),
+            "summary": summary_text,
+            "sys_lastMessageI18n": last_msg_i18n,
             **self._action_params(),
         }
         self._cloud.update_chat_card(out_track_id=self.out_track_id, card_params=params)
@@ -1514,12 +1648,16 @@ class ChatCardSession:
                 )
             except Exception:
                 pass
+        last_msg_i18n = json.dumps({"ZH_CN": "Lumi 回复失败", "zh_CN": "Lumi 回复失败"}, ensure_ascii=False)
         self._cloud.update_chat_card(
             out_track_id=self.out_track_id,
             card_params={
+                "config": json.dumps({"autoLayout": True}, separators=(",", ":")),
+                "autoLayout": "true",
                 "flowStatus": AI_CARD_STATUS_FAILED,
                 "error_text": cleaned,
                 "summary": "Lumi 回复失败",
+                "sys_lastMessageI18n": last_msg_i18n,
                 "action_text": "",
                 "action_url": "",
                 "action_icon_l": "",

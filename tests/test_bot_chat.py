@@ -16,7 +16,9 @@ from xlumi_notify.bot_chat import (
     DingTalkCloudClient,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
+    normalize_chat_markdown,
     parse_sse_chat_stream,
+    sanitize_streaming_markdown,
     verify_bot_callback_signature,
 )
 from xlumi_notify.clock import FakeClock
@@ -543,6 +545,29 @@ class TestStreamingAICard(unittest.TestCase):
         self.assertIn("结论如下：\n\n| 项目 | 状态 |", fixed)
         self.assertIn("```md\n说明\n| a | b |\n| - | - |\n```", fixed)
 
+    def test_normalize_and_sanitize_streaming_markdown(self) -> None:
+        # Headings demoted to compact bold outside code fences, untouched inside bash fences
+        norm = normalize_chat_markdown("### 根因分析\n```bash\n# 注释不动\necho ok\n```")
+        self.assertTrue(norm.startswith("**根因分析**\n```bash\n# 注释不动"))
+
+        # Unclosed fenced code block auto-closed mid-stream
+        s_code = sanitize_streaming_markdown("命令如下：\n```bash\nprintf %s $SECRET")
+        self.assertTrue(s_code.endswith("\n```"))
+
+        # Unclosed bold, inline code, HTML tag, and partial link sanitized mid-stream
+        self.assertEqual(sanitize_streaming_markdown("结果：**尚未闭合"), "结果：**尚未闭合**")
+        self.assertEqual(sanitize_streaming_markdown("路径：`/var/lib/xlumi"), "路径：`/var/lib/xlumi`")
+        self.assertEqual(sanitize_streaming_markdown("状态正常<font color='red"), "状态正常")
+        self.assertEqual(sanitize_streaming_markdown("详见 [排障文档](https://alidocs.dingtalk"), "详见 排障文档")
+        self.assertEqual(
+            sanitize_streaming_markdown("<font color='red'>告警"),
+            "<font color='red'>告警</font>",
+        )
+
+        # Incomplete trailing table header held back until divider arrives
+        s_tbl = sanitize_streaming_markdown("汇总如下：\n| 项目 | 状态 |")
+        self.assertEqual(s_tbl, "汇总如下：")
+
     def test_streaming_card_throttling_tool_links_and_finalize(self) -> None:
         recorded_http: list[dict[str, Any]] = []
 
@@ -665,12 +690,15 @@ class TestStreamingAICard(unittest.TestCase):
             self.assertEqual(webhook_replies, [])
 
             card_calls = [c for c in recorded_http if "/v1.0/card/" in c["url"]]
-            # 1) Initial createAndDeliver with PROCESSING
+            # 1) Initial createAndDeliver with PROCESSING + autoLayout + no frozen lastMessageI18n
             self.assertTrue(card_calls[0]["url"].endswith("/v1.0/card/instances/createAndDeliver"))
             init_params = card_calls[0]["body"]["cardData"]["cardParamMap"]
             self.assertEqual(card_calls[0]["body"]["cardTemplateId"], "chat-tpl-001.schema")
             self.assertEqual(init_params["flowStatus"], AI_CARD_STATUS_PROCESSING)
             self.assertEqual(init_params["status_text"], "正在思考…")
+            self.assertEqual(init_params["autoLayout"], "true")
+            self.assertEqual(json.loads(init_params["config"]), {"autoLayout": True})
+            self.assertNotIn("lastMessageI18n", card_calls[0]["body"]["imRobotOpenSpaceModel"])
 
             # 2) Tool status updates occurred during PROCESSING
             status_updates = [
@@ -692,11 +720,13 @@ class TestStreamingAICard(unittest.TestCase):
             # Table blank line inserted cleanly
             self.assertIn("详情：\n\n| 项 | 值 |", streaming_calls[2]["body"]["content"])
 
-            # 4) Final PUT /v1.0/card/instances sets FINISHED + wiki doc button ("查看原文")
+            # 4) Final PUT /v1.0/card/instances sets FINISHED + summary + wiki doc button ("查看原文")
             final_call = card_calls[-1]
             self.assertTrue(final_call["url"].endswith("/v1.0/card/instances"))
             final_params = final_call["body"]["cardData"]["cardParamMap"]
             self.assertEqual(final_params["flowStatus"], AI_CARD_STATUS_FINISHED)
+            self.assertEqual(final_params["summary"], "结论：OIDC 密钥不匹配。")
+            self.assertEqual(json.loads(final_params["sys_lastMessageI18n"])["ZH_CN"], "结论：OIDC 密钥不匹配。")
             self.assertEqual(final_params["action_text"], "查看原文")
             self.assertEqual(final_params["action_url"], "https://alidocs.dingtalk.com/i/nodes/doc-oidc")
             self.assertIn("btn-detail-light.png", final_params["action_icon_l"])
