@@ -56,7 +56,9 @@
         "backup.succeeded",
         "backup.failed",
         "heartbeat.ok",
-        "heartbeat.failed"
+        "heartbeat.failed",
+        "magpie.degraded",
+        "magpie.recovered"
       ],
       "allowed_monitors": [
         "etscaper-health",
