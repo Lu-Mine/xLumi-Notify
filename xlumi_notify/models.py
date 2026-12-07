@@ -1,0 +1,136 @@
+"""Core domain dataclasses."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class GitHubRepoRule:
+    repo: str
+    display_name: str
+    branch: str
+    workflow_path: str = ".github/workflows/deploy.yml"
+    site_url: str | None = None
+    environment: str = "prod"
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    source_id: str
+    token: str
+    allowed_event_types: tuple[str, ...] = ("*",)
+    allowed_monitors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MonitorConfig:
+    id: str
+    name: str
+    source_id: str
+    environment: str = "prod"
+    expected_interval_seconds: int = 86400
+    grace_seconds: int = 64800
+    startup_grace_seconds: int = 151200
+    runbook_hint: str = ""
+    action_url: str | None = None
+
+
+@dataclass(frozen=True)
+class DingTalkConfig:
+    mode: str = "mock"  # "mock" | "webhook" | "app_oto"
+    webhook_url: str | None = None
+    secret: str | None = None
+    keyword: str | None = None
+    app_key: str | None = None
+    app_secret: str | None = None
+    robot_code: str | None = None
+    oto_user_ids: tuple[str, ...] = ()
+    card_template_id: str | None = None
+    card_callback_route_key: str | None = None
+    card_callback_secret: str | None = None
+    api_base: str = "https://api.dingtalk.com"
+    mock_log_path: str = "data/mock-dingtalk.jsonl"
+    timeout_seconds: float = 10.0
+    max_per_minute: int = 18
+    at_on_error: str = "none"  # "none" | "all" | "mobiles" | "user_ids"
+    at_mobiles: tuple[str, ...] = ()
+    at_user_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    host: str = "127.0.0.1"
+    port: int = 8787
+    db_path: str = "data/xlumi-notify.sqlite3"
+    display_tz_offset_hours: int = 8
+    github_webhook_secret: str = ""
+    github_repos: tuple[GitHubRepoRule, ...] = ()
+    public_base_url: str = ""
+    github_app_id: str = ""
+    github_app_installation_id: str = ""
+    github_app_private_key_path: str = ""
+    sources: dict[str, SourceConfig] = field(default_factory=dict)
+    monitors: tuple[MonitorConfig, ...] = ()
+    dingtalk: DingTalkConfig = field(default_factory=DingTalkConfig)
+    admin_token: str | None = None
+    worker_poll_seconds: float = 2.0
+    monitor_check_seconds: float = 30.0
+    retry_base_seconds: float = 15.0
+    retry_max_seconds: float = 300.0
+    max_delivery_attempts: int = 8
+
+
+@dataclass(frozen=True)
+class NormalizedEvent:
+    source_id: str
+    event_key: str
+    event_type: str
+    environment: str
+    severity: str  # "info" | "warning" | "error" | "recovery"
+    title: str
+    summary: str
+    occurred_at: str
+    url: str | None = None
+    secondary_url: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+    source_delivery_id: str | None = None
+    monitor_id: str | None = None
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    status: str  # "enqueued" | "duplicate" | "suppressed" | "ignored"
+    event_id: int | None = None
+    delivery_id: int | None = None
+    reason: str | None = None
+    monitor_state: str | None = None
+
+
+@dataclass(frozen=True)
+class DeliveryRecord:
+    id: int
+    event_id: int
+    channel: str
+    status: str
+    payload_json: str
+    attempts: int
+    max_attempts: int
+    next_attempt_at: str
+    last_error: str | None
+    last_http_status: int | None
+    last_errcode: int | None
+    sent_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    ok: bool
+    retryable: bool = False
+    rate_limited: bool = False
+    http_status: int | None = None
+    errcode: int | None = None
+    errmsg: str | None = None

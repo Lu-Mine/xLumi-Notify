@@ -1,0 +1,1042 @@
+"""DingTalk payload formatting, HMAC signing, rate limiting, and webhook/mock senders."""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+import hashlib
+import hmac
+import json
+import logging
+from pathlib import Path
+import threading
+from typing import Any, Callable, Protocol
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from .clock import Clock, format_display_time, format_iso_datetime, parse_iso_datetime
+from .models import DingTalkConfig, NormalizedEvent, SendOutcome
+from .run_view import build_mobile_run_url
+
+
+logger = logging.getLogger("xlumi_notify.dingtalk")
+
+RETRYABLE_DINGTALK_ERRCODES = {
+    -1,      # system busy
+    88,      # system busy / transient
+    90018,   # transient throttle
+    130101,  # custom robot send rate limit (20 messages / min)
+}
+
+RATE_LIMIT_DINGTALK_ERRCODES = {
+    130101,
+    90018,
+}
+
+
+def compute_dingtalk_signature(secret: str, timestamp_ms: int) -> str:
+    """Compute URL-encoded base64 HMAC-SHA256 signature for DingTalk custom robot."""
+    string_to_sign = f"{timestamp_ms}\n{secret}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), string_to_sign, digestmod=hashlib.sha256).digest()
+    return urllib.parse.quote_plus(base64.b64encode(digest).decode("utf-8"))
+
+
+def sign_dingtalk_url(webhook_url: str, secret: str | None, timestamp_ms: int) -> str:
+    """Attach timestamp and sign query parameters when secret is configured."""
+    if not secret:
+        return webhook_url
+    sign = compute_dingtalk_signature(secret, timestamp_ms)
+    parsed = urllib.parse.urlsplit(webhook_url)
+    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    # Remove any pre-existing timestamp/sign before re-signing.
+    filtered = [(k, v) for k, v in query_items if k not in ("timestamp", "sign")]
+    base_query = urllib.parse.urlencode(filtered)
+    suffix = f"timestamp={timestamp_ms}&sign={sign}"
+    new_query = f"{base_query}&{suffix}" if base_query else suffix
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+
+
+def _escape_md_inline(text: str) -> str:
+    return text.replace("\r", " ").replace("\n", " ").strip()
+
+
+def _format_links_line(event: NormalizedEvent) -> str | None:
+    links: list[str] = []
+    if event.event_type == "deploy.succeeded":
+        if event.url:
+            links.append(f"[打开站点]({event.url})")
+        if event.secondary_url:
+            links.append(f"[查看运行记录]({event.secondary_url})")
+    elif event.event_type == "deploy.failed":
+        if event.url:
+            links.append(f"[查看运行记录]({event.url})")
+        if event.secondary_url:
+            links.append(f"[打开站点]({event.secondary_url})")
+    else:
+        if event.url:
+            links.append(f"[查看详情]({event.url})")
+        if event.secondary_url:
+            links.append(f"[关联入口]({event.secondary_url})")
+    if not links:
+        return None
+    return "- 入口：" + " · ".join(links)
+
+
+def render_dingtalk_payload(
+    event: NormalizedEvent,
+    config: DingTalkConfig,
+    *,
+    tz_offset_hours: int = 8,
+    public_base_url: str = "",
+    run_view_secret: str = "",
+) -> dict[str, Any]:
+    """Render a NormalizedEvent into a DingTalk custom-robot markdown payload."""
+    occurred_display = format_display_time(parse_iso_datetime(event.occurred_at), tz_offset_hours)
+    lines: list[str] = []
+
+    if event.event_type in ("deploy.succeeded", "deploy.failed"):
+        is_ok = event.event_type == "deploy.succeeded"
+        label = "部署成功" if is_ok else "部署失败"
+        display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
+        branch = str(event.meta.get("branch") or "")
+        attempt = event.meta.get("run_attempt")
+        commit_sha = str(event.meta.get("commit_sha") or "")
+        commit_msg = _escape_md_inline(str(event.meta.get("commit_message") or ""))
+        actor = str(event.meta.get("actor") or "")
+        conclusion = str(event.meta.get("conclusion") or "")
+        duration_sec = event.meta.get("duration_seconds")
+
+        title = f"[{label}] {display_name}" + (f" ({branch})" if branch else "")
+        lines.append(f"### {label} · {display_name}")
+
+        meta_parts = [f"环境：`{event.environment}`"]
+        if branch:
+            meta_parts.append(f"分支：`{branch}`")
+        if attempt:
+            meta_parts.append(f"第 {attempt} 次尝试")
+        if not is_ok and conclusion:
+            meta_parts.append(f"结论：`{conclusion}`")
+        lines.append("- " + " · ".join(meta_parts))
+
+        if commit_sha or commit_msg:
+            commit_text = f"`{commit_sha}` {commit_msg}".strip() if commit_sha else commit_msg
+            lines.append(f"- 提交：{commit_text}")
+
+        tail_parts: list[str] = []
+        if actor:
+            tail_parts.append(f"触发：{actor}")
+        if isinstance(duration_sec, (int, float)) and duration_sec >= 0:
+            tail_parts.append(f"耗时：{int(duration_sec)}s")
+        tail_parts.append(f"时间：{occurred_display}")
+        lines.append("- " + " · ".join(tail_parts))
+
+        link_line = _format_links_line(event)
+        if link_line:
+            lines.append(link_line)
+
+    elif event.event_type in ("monitor.overdue", "monitor.failed", "monitor.recovered"):
+        label_map = {
+            "monitor.overdue": "备份逾期" if "backup" in (event.monitor_id or "") else "监控逾期",
+            "monitor.failed": "备份失败" if "backup" in (event.monitor_id or "") else "监控失败",
+            "monitor.recovered": "备份恢复" if "backup" in (event.monitor_id or "") else "监控恢复",
+        }
+        label = label_map[event.event_type]
+        monitor_name = str(event.meta.get("monitor_name") or event.title)
+        title = f"[{label}] {monitor_name}"
+        lines.append(f"### {label} · {monitor_name}")
+        lines.append(f"- 环境：`{event.environment}` · 时间：{occurred_display}")
+        lines.append(f"- 摘要：{_escape_md_inline(event.summary)}")
+
+        last_success_at = event.meta.get("last_success_at")
+        if event.event_type == "monitor.overdue":
+            if last_success_at:
+                last_ok_display = format_display_time(parse_iso_datetime(str(last_success_at)), tz_offset_hours)
+                elapsed_h = event.meta.get("elapsed_hours")
+                threshold_h = event.meta.get("threshold_hours")
+                lines.append(
+                    f"- 上次成功：{last_ok_display}（已过 {elapsed_h}h，阈值 {threshold_h}h）"
+                )
+            else:
+                lines.append("- 上次成功：尚无成功心跳（已过首次上线宽限期）")
+        elif event.event_type == "monitor.recovered":
+            prev_state = event.meta.get("previous_state")
+            downtime_h = event.meta.get("incident_duration_hours")
+            if prev_state:
+                detail = f"{prev_state}"
+                if downtime_h is not None:
+                    detail += f"，持续 {downtime_h}h"
+                lines.append(f"- 恢复前状态：{detail}")
+            if "backup" in (event.monitor_id or ""):
+                lines.append("- 说明：仅确认最新快照已保存，不含恢复演练校验")
+
+        runbook_hint = str(event.meta.get("runbook_hint") or "").strip()
+        if runbook_hint and event.event_type != "monitor.recovered":
+            lines.append(f"- 排查：{runbook_hint}")
+
+        link_line = _format_links_line(event)
+        if link_line:
+            lines.append(link_line)
+
+    else:
+        severity_labels = {
+            "info": "通知",
+            "warning": "告警",
+            "error": "故障",
+            "recovery": "恢复",
+        }
+        prefix = severity_labels.get(event.severity, "通知")
+        title = f"[{prefix}] {_escape_md_inline(event.title)}"
+        lines.append(f"### {prefix} · {_escape_md_inline(event.title)}")
+        lines.append(f"- 来源：`{event.source_id}` · 环境：`{event.environment}` · 类型：`{event.event_type}`")
+        lines.append(f"- 摘要：{_escape_md_inline(event.summary)}")
+        lines.append(f"- 时间：{occurred_display}")
+        link_line = _format_links_line(event)
+        if link_line:
+            lines.append(link_line)
+
+    at_payload: dict[str, Any] = {
+        "atMobiles": [],
+        "atUserIds": [],
+        "isAtAll": False,
+    }
+    if event.severity == "error":
+        if config.at_on_error == "all":
+            at_payload["isAtAll"] = True
+        elif config.at_on_error == "mobiles" and config.at_mobiles:
+            at_payload["atMobiles"] = list(config.at_mobiles)
+            lines.append("\n" + " ".join(f"@{m}" for m in config.at_mobiles))
+        elif config.at_on_error == "user_ids" and config.at_user_ids:
+            at_payload["atUserIds"] = list(config.at_user_ids)
+            lines.append("\n" + " ".join(f"@{u}" for u in config.at_user_ids))
+
+    text = "\n".join(lines)
+    if config.keyword and config.keyword not in text:
+        text = f"{config.keyword}\n{text}"
+
+    return {
+        "msgtype": "markdown",
+        "markdown": {
+            "title": title[:120],
+            "text": text,
+        },
+        "at": at_payload,
+        "card": render_card_params(
+            event,
+            summary_title=title[:120],
+            tz_offset_hours=tz_offset_hours,
+            public_base_url=public_base_url,
+            run_view_secret=run_view_secret,
+        ),
+    }
+
+
+DEFAULT_ICON_BASE_URL = "https://n0t1fy.xlumi.cn/icons"
+ICON_ASSET_VERSION = "2"
+
+HEADER_COLOR_TOKENS: dict[str, tuple[str, str]] = {
+    "green": ("extended_green0_color", "common_green1_color"),
+    "red": ("extended_red0_color", "common_red1_color"),
+    "orange": ("extended_yellow0_color", "common_orange1_color"),
+    "blue": ("extended_blue0_color", "common_blue1_color"),
+}
+
+
+def _lucide_pair(icon_key: str, *, base_url: str = DEFAULT_ICON_BASE_URL) -> tuple[str, str]:
+    """Return (light_url, dark_url) for a status or category Lucide PNG icon."""
+    if not icon_key:
+        return ("", "")
+    root = base_url.rstrip("/")
+    return (
+        f"{root}/{icon_key}-light.png?v={ICON_ASSET_VERSION}",
+        f"{root}/{icon_key}-dark.png?v={ICON_ASSET_VERSION}",
+    )
+
+
+def _lucide_btn(icon_key: str, *, primary: bool, base_url: str = DEFAULT_ICON_BASE_URL) -> tuple[str, str]:
+    """Return (light_url, dark_url) for a primary (DingTalk blue) or secondary (slate) button Lucide icon."""
+    if not icon_key:
+        return ("", "")
+    root = base_url.rstrip("/")
+    if primary:
+        return (
+            f"{root}/{icon_key}-blue-light.png?v={ICON_ASSET_VERSION}",
+            f"{root}/{icon_key}-blue-dark.png?v={ICON_ASSET_VERSION}",
+        )
+    return (
+        f"{root}/{icon_key}-light.png?v={ICON_ASSET_VERSION}",
+        f"{root}/{icon_key}-dark.png?v={ICON_ASSET_VERSION}",
+    )
+
+
+def render_card_params(
+    event: NormalizedEvent,
+    *,
+    summary_title: str,
+    tz_offset_hours: int = 8,
+    icon_base_url: str = DEFAULT_ICON_BASE_URL,
+    public_base_url: str = "",
+    run_view_secret: str = "",
+) -> dict[str, Any]:
+    """Build structured cardParamMap for DingTalk Card Platform v5 template (createAndDeliver).
+
+    Layout conventions:
+    - Custom Lucide PNG icons (light + dark variants) rendered natively inside BaseText & SingleButton
+      so vertical baseline alignment is handled directly by DingTalk's client renderer.
+    - Message-type status icon sits before the top header title (inside a themed header banner).
+    - No middot ('·') text separators: single-column info rows (one item per row) + split left/right footer.
+    - 2-character field labels for tight label columns.
+    - Button labels <= 4 CJK characters so DingTalk never clips them.
+    """
+    occurred_dt = parse_iso_datetime(event.occurred_at)
+    occurred_display = format_display_time(occurred_dt, tz_offset_hours)
+    time_label = occurred_display[5:16]  # "MM-DD HH:MM"
+
+    header_color = "blue"
+    type_icon_key = "status-info"
+    header_title = _escape_md_inline(event.title)
+    headline = _escape_md_inline(event.summary)
+    source_label = event.source_id
+    # Each slot: (lucide_key, 2-char label, value)
+    grid_items: list[tuple[str, str, str]] = []
+    detail_item: tuple[str, str, str] = ("", "", "")
+    # Each button: (label <= 4 chars, pc_url, mobile_url, lucide_btn_key)
+    buttons: list[tuple[str, str, str, str]] = []
+
+    if event.event_type in ("deploy.succeeded", "deploy.failed"):
+        is_ok = event.event_type == "deploy.succeeded"
+        header_color = "green" if is_ok else "red"
+        type_icon_key = "status-ok" if is_ok else "status-err"
+        display_name = str(event.meta.get("display_name") or event.meta.get("repo") or event.title)
+        branch = str(event.meta.get("branch") or "-")
+        attempt = event.meta.get("run_attempt")
+        commit_sha = str(event.meta.get("commit_sha") or "-")
+        commit_msg = _escape_md_inline(str(event.meta.get("commit_message") or ""))
+        actor = str(event.meta.get("actor") or "-")
+        conclusion = str(event.meta.get("conclusion") or "")
+        duration_sec = event.meta.get("duration_seconds")
+        duration_text = f"{int(duration_sec)}s" if isinstance(duration_sec, (int, float)) and duration_sec >= 0 else "-"
+
+        header_title = f"{display_name} {'部署成功' if is_ok else '部署失败'}"
+        headline = commit_msg or (f"{display_name} 生产部署已完成" if is_ok else f"{display_name} 部署失败（{conclusion}）")
+        source_label = "GitHub Actions"
+
+        grid_items = [
+            ("cat-branch", "分支", branch),
+            ("cat-env", "环境", event.environment),
+            ("cat-commit", "提交", commit_sha),
+            ("cat-clock", "耗时", duration_text if is_ok else (conclusion or duration_text)),
+        ]
+        if attempt and int(attempt) > 1:
+            detail_item = ("cat-user", "触发", f"{actor}（第 {attempt} 次）")
+        elif actor and actor != "-":
+            detail_item = ("cat-user", "触发", actor)
+
+        mobile_run_url = build_mobile_run_url(
+            public_base_url,
+            run_view_secret,
+            str(event.meta.get("repo") or ""),
+            event.meta.get("run_id"),
+            attempt or 1,
+        )
+
+        if is_ok:
+            if event.url:
+                buttons.append(("打开站点", event.url, event.url, "btn-site"))
+            if event.secondary_url:
+                buttons.append(("运行记录", event.secondary_url, mobile_run_url or event.secondary_url, "btn-log"))
+        else:
+            if event.url:
+                buttons.append(("运行记录", event.url, mobile_run_url or event.url, "btn-log"))
+            if event.secondary_url:
+                buttons.append(("打开站点", event.secondary_url, event.secondary_url, "btn-site"))
+
+    elif event.event_type in ("monitor.overdue", "monitor.failed", "monitor.recovered"):
+        is_backup = "backup" in (event.monitor_id or "")
+        monitor_name = str(event.meta.get("monitor_name") or event.title)
+        short_name = monitor_name.replace("Windows -> LumiNAS 备份", "Windows 备份")
+        source_label = "LumiNAS 备份" if is_backup else "定时监控"
+        status_cat = "cat-backup" if is_backup else "cat-layers"
+
+        if event.event_type == "monitor.overdue":
+            header_color = "orange"
+            type_icon_key = "status-warn"
+            header_title = f"{short_name} 逾期"
+            elapsed_h = event.meta.get("elapsed_hours")
+            threshold_h = event.meta.get("threshold_hours")
+            last_ok = event.meta.get("last_success_at")
+            last_ok_short = (
+                format_display_time(parse_iso_datetime(str(last_ok)), tz_offset_hours)[5:16]
+                if last_ok
+                else "无记录"
+            )
+            grid_items = [
+                ("cat-env", "环境", event.environment),
+                (status_cat, "状态", "超过宽限"),
+                ("cat-clock", "上次", last_ok_short),
+                ("cat-clock", "已过", f"{elapsed_h}h / {threshold_h}h" if elapsed_h is not None else "首装逾期"),
+            ]
+            hint = str(event.meta.get("runbook_hint") or "").strip()
+            if hint:
+                detail_item = ("cat-wrench", "排查", hint)
+        elif event.event_type == "monitor.failed":
+            header_color = "red"
+            type_icon_key = "status-err"
+            header_title = f"{short_name} 失败"
+            grid_items = [
+                ("cat-env", "环境", event.environment),
+                (status_cat, "状态", "执行出错"),
+                ("", "", ""),
+                ("", "", ""),
+            ]
+            hint = str(event.meta.get("runbook_hint") or "").strip()
+            if hint:
+                detail_item = ("cat-wrench", "排查", hint)
+        else:
+            header_color = "green"
+            type_icon_key = "status-recover"
+            header_title = f"{short_name} 恢复"
+            prev_state = str(event.meta.get("previous_state") or "异常")
+            downtime_h = event.meta.get("incident_duration_hours")
+            grid_items = [
+                ("cat-env", "环境", event.environment),
+                (status_cat, "状态", "已恢复"),
+                ("cat-layers", "原状", prev_state),
+                ("cat-clock", "持续", f"{downtime_h}h" if downtime_h is not None else "-"),
+            ]
+            if is_backup:
+                detail_item = ("cat-info", "说明", "仅确认最新快照已保存，不含恢复演练校验")
+
+        if event.url:
+            buttons.append(("查看详情", event.url, event.url, "btn-detail"))
+
+    else:
+        style_map = {
+            "info": ("blue", "status-info"),
+            "warning": ("orange", "status-warn"),
+            "error": ("red", "status-err"),
+            "recovery": ("green", "status-ok"),
+        }
+        header_color, type_icon_key = style_map.get(event.severity, ("blue", "status-info"))
+        header_title = _escape_md_inline(event.title)
+        source_label = event.source_id
+        grid_items = [
+            ("cat-source", "来源", event.source_id),
+            ("cat-env", "环境", event.environment),
+            ("cat-layers", "类型", event.event_type),
+            ("cat-info", "级别", event.severity),
+        ]
+        if event.url:
+            buttons.append(("查看详情", event.url, event.url, "btn-detail"))
+        if event.secondary_url:
+            buttons.append(("关联入口", event.secondary_url, event.secondary_url, "btn-link"))
+
+    while len(grid_items) < 4:
+        grid_items.append(("", "", ""))
+
+    type_l, type_d = _lucide_pair(type_icon_key, base_url=icon_base_url)
+    i1_l, i1_d = _lucide_pair(grid_items[0][0], base_url=icon_base_url)
+    i2_l, i2_d = _lucide_pair(grid_items[1][0], base_url=icon_base_url)
+    i3_l, i3_d = _lucide_pair(grid_items[2][0], base_url=icon_base_url)
+    i4_l, i4_d = _lucide_pair(grid_items[3][0], base_url=icon_base_url)
+    i5_l, i5_d = _lucide_pair(detail_item[0], base_url=icon_base_url)
+
+    btn1_text, btn1_url, btn1_mobile_url, btn1_key = buttons[0] if len(buttons) >= 1 else ("", "", "", "")
+    btn2_text, btn2_url, btn2_mobile_url, btn2_key = buttons[1] if len(buttons) >= 2 else ("", "", "", "")
+    btn1_l, btn1_d = _lucide_btn(btn1_key, primary=False, base_url=icon_base_url)
+    btn2_l, btn2_d = _lucide_btn(btn2_key, primary=False, base_url=icon_base_url)
+
+    header_bg_color, header_text_color = HEADER_COLOR_TOKENS.get(
+        header_color, HEADER_COLOR_TOKENS["blue"]
+    )
+
+    card_param_map: dict[str, str] = {
+        "header_title": header_title[:80],
+        "header_color": header_color,
+        "header_bg_color": header_bg_color,
+        "header_text_color": header_text_color,
+        "type_icon_light": type_l,
+        "type_icon_dark": type_d,
+        "headline": headline[:240],
+        "i1_l": i1_l,
+        "i1_d": i1_d,
+        "k1": grid_items[0][1],
+        "v1": grid_items[0][2][:80],
+        "i2_l": i2_l,
+        "i2_d": i2_d,
+        "k2": grid_items[1][1],
+        "v2": grid_items[1][2][:80],
+        "i3_l": i3_l,
+        "i3_d": i3_d,
+        "k3": grid_items[2][1],
+        "v3": grid_items[2][2][:80],
+        "i4_l": i4_l,
+        "i4_d": i4_d,
+        "k4": grid_items[3][1],
+        "v4": grid_items[3][2][:80],
+        "i5_l": i5_l,
+        "i5_d": i5_d,
+        "k5": detail_item[1],
+        "v5": detail_item[2][:160],
+        "source_label": source_label[:40],
+        "time_label": time_label,
+        "btn1_text": btn1_text[:4],
+        "btn1_url": btn1_url,
+        "btn1_mobile_url": btn1_mobile_url,
+        "btn1_i_l": btn1_l,
+        "btn1_i_d": btn1_d,
+        "btn2_text": btn2_text[:4],
+        "btn2_url": btn2_url,
+        "btn2_mobile_url": btn2_mobile_url,
+        "btn2_i_l": btn2_l,
+        "btn2_i_d": btn2_d,
+        "detail_expanded": "false",
+        "detail_body": "",
+        "expand_btn_text": "展开详情",
+    }
+    return {
+        "summary": summary_title[:120],
+        "cardParamMap": card_param_map,
+    }
+
+
+def classify_dingtalk_response(http_status: int, raw_body: bytes) -> SendOutcome:
+    """Interpret DingTalk HTTP status + business JSON body (errcode)."""
+    text_body = raw_body.decode("utf-8", errors="replace").strip()
+    parsed: dict[str, Any] | None = None
+    if text_body:
+        try:
+            candidate = json.loads(text_body)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except json.JSONDecodeError:
+            parsed = None
+
+    errcode = parsed.get("errcode") if parsed is not None else None
+    errmsg = str(parsed.get("errmsg")) if parsed is not None and "errmsg" in parsed else text_body[:240]
+
+    if http_status == 200:
+        if errcode == 0:
+            return SendOutcome(ok=True, http_status=200, errcode=0, errmsg=errmsg or "ok")
+        if isinstance(errcode, int):
+            retryable = errcode in RETRYABLE_DINGTALK_ERRCODES
+            rate_limited = errcode in RATE_LIMIT_DINGTALK_ERRCODES
+            return SendOutcome(
+                ok=False,
+                retryable=retryable,
+                rate_limited=rate_limited,
+                http_status=200,
+                errcode=errcode,
+                errmsg=errmsg or f"dingtalk errcode {errcode}",
+            )
+        return SendOutcome(
+            ok=False,
+            retryable=True,
+            http_status=200,
+            errmsg=f"unexpected non-JSON 200 response: {text_body[:160]}",
+        )
+
+    if http_status == 429:
+        return SendOutcome(
+            ok=False,
+            retryable=True,
+            rate_limited=True,
+            http_status=429,
+            errcode=errcode if isinstance(errcode, int) else None,
+            errmsg=errmsg or "HTTP 429 Too Many Requests",
+        )
+
+    if 500 <= http_status < 600:
+        return SendOutcome(
+            ok=False,
+            retryable=True,
+            http_status=http_status,
+            errcode=errcode if isinstance(errcode, int) else None,
+            errmsg=errmsg or f"HTTP {http_status}",
+        )
+
+    return SendOutcome(
+        ok=False,
+        retryable=False,
+        http_status=http_status,
+        errcode=errcode if isinstance(errcode, int) else None,
+        errmsg=errmsg or f"HTTP {http_status}",
+    )
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe sliding window limiter to stay below DingTalk's 20 msg/min cap."""
+
+    def __init__(self, max_per_minute: int, clock: Clock) -> None:
+        self._max = max(1, max_per_minute)
+        self._clock = clock
+        self._timestamps: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> float:
+        """Return 0.0 if allowed (and record send), else seconds until next slot opens."""
+        with self._lock:
+            now = self._clock.monotonic()
+            cutoff = now - 60.0
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            if len(self._timestamps) < self._max:
+                self._timestamps.append(now)
+                return 0.0
+            wait_for = max(1.0, (self._timestamps[0] + 60.0) - now)
+            return wait_for
+
+
+class DingTalkSender(Protocol):
+    def send(self, payload: dict[str, Any], *, delivery_id: int, event_id: int) -> SendOutcome:
+        ...
+
+
+class WebhookDingTalkSender:
+    """Real DingTalk custom webhook sender with HMAC-SHA256 signing and error classification."""
+
+    def __init__(self, config: DingTalkConfig, clock: Clock) -> None:
+        if not config.webhook_url:
+            raise ValueError("WebhookDingTalkSender requires config.webhook_url")
+        self._config = config
+        self._clock = clock
+
+    def send(self, payload: dict[str, Any], *, delivery_id: int, event_id: int) -> SendOutcome:
+        timestamp_ms = int(self._clock.now().timestamp() * 1000)
+        url = sign_dingtalk_url(self._config.webhook_url or "", self._config.secret, timestamp_ms)
+        webhook_payload = {k: v for k, v in payload.items() if k != "card"}
+        body_bytes = json.dumps(webhook_payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url=url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "xLumi-Notify/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._config.timeout_seconds) as resp:
+                status = int(resp.status)
+                resp_bytes = resp.read()
+                return classify_dingtalk_response(status, resp_bytes)
+        except urllib.error.HTTPError as exc:
+            resp_bytes = exc.read() if exc.fp is not None else b""
+            return classify_dingtalk_response(int(exc.code), resp_bytes)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return SendOutcome(
+                ok=False,
+                retryable=True,
+                errmsg=f"network error: {exc}",
+            )
+
+
+class MockDingTalkSender:
+    """Local no-secret DingTalk sink that writes JSONL and logs readable messages."""
+
+    def __init__(
+        self,
+        config: DingTalkConfig,
+        clock: Clock,
+        *,
+        fault_injector: Callable[[dict[str, Any], int], SendOutcome | None] | None = None,
+    ) -> None:
+        self._config = config
+        self._clock = clock
+        self._fault_injector = fault_injector
+        self._lock = threading.Lock()
+        self.sent_records: list[dict[str, Any]] = []
+
+    def send(self, payload: dict[str, Any], *, delivery_id: int, event_id: int) -> SendOutcome:
+        if self._fault_injector is not None:
+            injected = self._fault_injector(payload, delivery_id)
+            if injected is not None:
+                return injected
+
+        record = {
+            "sent_at": format_iso_datetime(self._clock.now()),
+            "delivery_id": delivery_id,
+            "event_id": event_id,
+            "payload": payload,
+        }
+        with self._lock:
+            self.sent_records.append(record)
+            log_path = Path(self._config.mock_log_path)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        title = payload.get("markdown", {}).get("title", "")
+        logger.info("[MOCK DINGTALK] delivery=%s event=%s title=%s", delivery_id, event_id, title)
+        return SendOutcome(ok=True, http_status=200, errcode=0, errmsg="mock-ok")
+
+
+def classify_dingtalk_openapi_response(
+    http_status: int,
+    raw_body: bytes,
+    *,
+    target_user_ids: tuple[str, ...],
+) -> SendOutcome:
+    """Interpret DingTalk OpenAPI v1.0 response (/v1.0/robot/oToMessages/batchSend)."""
+    text_body = raw_body.decode("utf-8", errors="replace").strip()
+    parsed: dict[str, Any] | None = None
+    if text_body:
+        try:
+            candidate = json.loads(text_body)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except json.JSONDecodeError:
+            parsed = None
+
+    if http_status == 200 and parsed is not None:
+        code = parsed.get("code")
+        if code is not None and str(code) != "0":
+            msg = str(parsed.get("message") or code)
+            retryable = str(code).lower() in ("systemerror", "serviceunavailable", "ratelimitexceeded")
+            return SendOutcome(
+                ok=False,
+                retryable=retryable,
+                rate_limited="rate" in str(code).lower(),
+                http_status=200,
+                errmsg=f"{code}: {msg}",
+            )
+
+        target_set = set(target_user_ids)
+        flow_controlled = set(str(x) for x in (parsed.get("flowControlledStaffIdList") or []))
+        invalid_ids = set(str(x) for x in (parsed.get("invalidStaffIdList") or []))
+
+        if target_set and target_set.issubset(flow_controlled):
+            return SendOutcome(
+                ok=False,
+                retryable=True,
+                rate_limited=True,
+                http_status=200,
+                errmsg=f"flowControlledStaffIdList: {sorted(flow_controlled)}",
+            )
+        if target_set and target_set.issubset(invalid_ids):
+            return SendOutcome(
+                ok=False,
+                retryable=False,
+                http_status=200,
+                errmsg=f"invalidStaffIdList: {sorted(invalid_ids)}",
+            )
+        if invalid_ids:
+            logger.warning("DingTalk oTo batchSend partial invalidStaffIdList=%s", sorted(invalid_ids))
+
+        query_key = str(parsed.get("processQueryKey") or "ok")
+        return SendOutcome(ok=True, http_status=200, errcode=0, errmsg=query_key)
+
+    code_str = str(parsed.get("code") or "") if parsed else ""
+    msg_str = str(parsed.get("message") or text_body[:240]) if parsed else text_body[:240]
+    detail = f"{code_str}: {msg_str}".strip(": ") if code_str else msg_str
+
+    if http_status == 429 or "ratelimit" in code_str.lower() or "throttl" in code_str.lower():
+        return SendOutcome(
+            ok=False,
+            retryable=True,
+            rate_limited=True,
+            http_status=http_status,
+            errmsg=detail or f"HTTP {http_status}",
+        )
+    if 500 <= http_status < 600:
+        return SendOutcome(
+            ok=False,
+            retryable=True,
+            http_status=http_status,
+            errmsg=detail or f"HTTP {http_status}",
+        )
+    return SendOutcome(
+        ok=False,
+        retryable=False,
+        http_status=http_status,
+        errmsg=detail or f"HTTP {http_status}",
+    )
+
+
+def classify_dingtalk_card_response(http_status: int, raw_body: bytes) -> SendOutcome:
+    """Interpret DingTalk Card Platform createAndDeliver response."""
+    text_body = raw_body.decode("utf-8", errors="replace").strip()
+    parsed: dict[str, Any] | None = None
+    if text_body:
+        try:
+            candidate = json.loads(text_body)
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except json.JSONDecodeError:
+            parsed = None
+
+    if http_status == 200 and parsed is not None:
+        if parsed.get("success") is False:
+            msg = str(parsed.get("message") or parsed.get("code") or text_body[:200])
+            return SendOutcome(ok=False, retryable=False, http_status=200, errmsg=msg)
+        result = parsed.get("result") if isinstance(parsed.get("result"), dict) else parsed
+        deliver_results = result.get("deliverResults") if isinstance(result, dict) else None
+        if isinstance(deliver_results, list) and deliver_results:
+            failures = [r for r in deliver_results if isinstance(r, dict) and r.get("success") is False]
+            if len(failures) == len(deliver_results):
+                err_msg = "; ".join(str(f.get("errorMsg") or "deliver failed") for f in failures)
+                retryable = any(w in err_msg.lower() for w in ("rate", "limit", "timeout", "busy", "system"))
+                return SendOutcome(
+                    ok=False,
+                    retryable=retryable,
+                    rate_limited=("rate" in err_msg.lower() or "limit" in err_msg.lower()),
+                    http_status=200,
+                    errmsg=err_msg[:240],
+                )
+        out_track = str(result.get("outTrackId") or "ok") if isinstance(result, dict) else "ok"
+        return SendOutcome(ok=True, http_status=200, errcode=0, errmsg=out_track)
+
+    return classify_dingtalk_openapi_response(http_status, raw_body, target_user_ids=())
+
+
+class AppOToDingTalkSender:
+    """DingTalk Enterprise Internal App 1-on-1 robot sender (no group required).
+
+    Uses:
+    - POST {api_base}/v1.0/oauth2/accessToken
+    - POST {api_base}/v1.0/robot/oToMessages/batchSend (msgKey=sampleMarkdown)
+    """
+
+    def __init__(self, config: DingTalkConfig, clock: Clock) -> None:
+        if not config.app_key or not config.app_secret:
+            raise ValueError("AppOToDingTalkSender requires config.app_key and config.app_secret")
+        if not config.oto_user_ids:
+            raise ValueError("AppOToDingTalkSender requires config.oto_user_ids")
+        self._config = config
+        self._clock = clock
+        self._token_lock = threading.Lock()
+        self._cached_token: str | None = None
+        self._token_expires_mono: float = 0.0
+
+    def _invalidate_token(self) -> None:
+        with self._token_lock:
+            self._cached_token = None
+            self._token_expires_mono = 0.0
+
+    def _get_access_token(self, *, force_refresh: bool = False) -> tuple[str | None, SendOutcome | None]:
+        with self._token_lock:
+            now_mono = self._clock.monotonic()
+            if not force_refresh and self._cached_token and now_mono < (self._token_expires_mono - 60.0):
+                return self._cached_token, None
+
+            url = f"{self._config.api_base.rstrip('/')}/v1.0/oauth2/accessToken"
+            req_body = json.dumps(
+                {
+                    "appKey": self._config.app_key,
+                    "appSecret": self._config.app_secret,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                url=url,
+                data=req_body,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "User-Agent": "xLumi-Notify/0.1",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._config.timeout_seconds) as resp:
+                    raw = resp.read()
+                    parsed = json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read() if exc.fp is not None else b""
+                status = int(exc.code)
+                retryable = status == 429 or (500 <= status < 600)
+                return None, SendOutcome(
+                    ok=False,
+                    retryable=retryable,
+                    rate_limited=(status == 429),
+                    http_status=status,
+                    errmsg=f"accessToken HTTP {status}: {raw.decode('utf-8', errors='replace')[:200]}",
+                )
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                return None, SendOutcome(
+                    ok=False,
+                    retryable=True,
+                    errmsg=f"accessToken error: {exc}",
+                )
+
+            token = parsed.get("accessToken")
+            expire_in = int(parsed.get("expireIn") or 7200)
+            if not isinstance(token, str) or not token:
+                return None, SendOutcome(
+                    ok=False,
+                    retryable=False,
+                    http_status=200,
+                    errmsg=f"accessToken missing in response: {str(parsed)[:200]}",
+                )
+
+            self._cached_token = token
+            self._token_expires_mono = self._clock.monotonic() + max(120, expire_in)
+            return token, None
+
+    def _post_oto(self, token: str, payload: dict[str, Any]) -> tuple[int | None, bytes, SendOutcome | None]:
+        md = payload.get("markdown") if isinstance(payload.get("markdown"), dict) else {}
+        title = str(md.get("title") or "xLumi Notify")[:120]
+        text = str(md.get("text") or title)
+
+        url = f"{self._config.api_base.rstrip('/')}/v1.0/robot/oToMessages/batchSend"
+        body = {
+            "robotCode": self._config.robot_code or self._config.app_key,
+            "userIds": list(self._config.oto_user_ids),
+            "msgKey": "sampleMarkdown",
+            "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
+        }
+        req = urllib.request.Request(
+            url=url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "x-acs-dingtalk-access-token": token,
+                "User-Agent": "xLumi-Notify/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._config.timeout_seconds) as resp:
+                return int(resp.status), resp.read(), None
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() if exc.fp is not None else b""
+            return int(exc.code), raw, None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, b"", SendOutcome(ok=False, retryable=True, errmsg=f"network error: {exc}")
+
+    def _post_card_oto(
+        self,
+        token: str,
+        payload: dict[str, Any],
+        *,
+        user_id: str,
+        out_track_id: str,
+    ) -> tuple[int | None, bytes, SendOutcome | None]:
+        card_block = payload.get("card") if isinstance(payload.get("card"), dict) else {}
+        md = payload.get("markdown") if isinstance(payload.get("markdown"), dict) else {}
+        summary = str(card_block.get("summary") or md.get("title") or "xLumi Notify")[:120]
+        raw_params = card_block.get("cardParamMap") if isinstance(card_block.get("cardParamMap"), dict) else {
+            "header_title": summary,
+            "header_color": "blue",
+            "header_bg_color": HEADER_COLOR_TOKENS["blue"][0],
+            "header_text_color": HEADER_COLOR_TOKENS["blue"][1],
+            "headline": str(md.get("text") or summary)[:240],
+            "k1": "",
+            "v1": "",
+            "k2": "",
+            "v2": "",
+            "k3": "",
+            "v3": "",
+            "show_r2": "false",
+            "show_r3": "false",
+            "footer": "xLumi Notify",
+            "show_btns": "false",
+            "show_btn2": "false",
+            "btn1_text": "",
+            "btn1_url": "",
+            "btn2_text": "",
+            "btn2_url": "",
+        }
+        card_param_map = {str(k): str(v) for k, v in raw_params.items()}
+
+        url = f"{self._config.api_base.rstrip('/')}/v1.0/card/instances/createAndDeliver"
+        body = {
+            "cardTemplateId": self._config.card_template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": card_param_map,
+            },
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
+            "imRobotOpenSpaceModel": {
+                "supportForward": True,
+                "lastMessageI18n": {
+                    "ZH_CN": summary,
+                },
+            },
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self._config.robot_code or self._config.app_key,
+            },
+        }
+        if self._config.card_callback_route_key:
+            body["callbackType"] = "HTTP"
+            body["callbackRouteKey"] = self._config.card_callback_route_key
+        req = urllib.request.Request(
+            url=url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "x-acs-dingtalk-access-token": token,
+                "User-Agent": "xLumi-Notify/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._config.timeout_seconds) as resp:
+                return int(resp.status), resp.read(), None
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() if exc.fp is not None else b""
+            return int(exc.code), raw, None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return None, b"", SendOutcome(ok=False, retryable=True, errmsg=f"network error: {exc}")
+
+    def send(self, payload: dict[str, Any], *, delivery_id: int, event_id: int) -> SendOutcome:
+        token, err = self._get_access_token(force_refresh=False)
+        if err is not None or not token:
+            return err or SendOutcome(ok=False, retryable=True, errmsg="missing access token")
+
+        if self._config.card_template_id:
+            last_outcome = SendOutcome(ok=True, http_status=200, errcode=0, errmsg="ok")
+            for idx, user_id in enumerate(self._config.oto_user_ids):
+                track_id = f"xlumi-notify-d{delivery_id}-e{event_id}-u{idx}"
+                status, raw, net_err = self._post_card_oto(
+                    token, payload, user_id=user_id, out_track_id=track_id
+                )
+                if net_err is not None:
+                    return net_err
+                if status == 401:
+                    self._invalidate_token()
+                    token, err = self._get_access_token(force_refresh=True)
+                    if err is not None or not token:
+                        return err or SendOutcome(
+                            ok=False, retryable=False, http_status=401, errmsg="token refresh failed"
+                        )
+                    status, raw, net_err = self._post_card_oto(
+                        token, payload, user_id=user_id, out_track_id=track_id
+                    )
+                    if net_err is not None:
+                        return net_err
+                assert status is not None
+                outcome = classify_dingtalk_card_response(status, raw)
+                if not outcome.ok:
+                    return outcome
+                last_outcome = outcome
+            return last_outcome
+
+        status, raw, net_err = self._post_oto(token, payload)
+        if net_err is not None:
+            return net_err
+
+        # If token expired or invalidated on DingTalk side, refresh once and retry immediately.
+        if status == 401:
+            self._invalidate_token()
+            token, err = self._get_access_token(force_refresh=True)
+            if err is not None or not token:
+                return err or SendOutcome(ok=False, retryable=False, http_status=401, errmsg="token refresh failed")
+            status, raw, net_err = self._post_oto(token, payload)
+            if net_err is not None:
+                return net_err
+
+        assert status is not None
+        return classify_dingtalk_openapi_response(
+            status,
+            raw,
+            target_user_ids=self._config.oto_user_ids,
+        )
+
+
+def create_sender(config: DingTalkConfig, clock: Clock) -> DingTalkSender:
+    if config.mode == "webhook":
+        return WebhookDingTalkSender(config, clock)
+    if config.mode == "app_oto":
+        return AppOToDingTalkSender(config, clock)
+    return MockDingTalkSender(config, clock)
