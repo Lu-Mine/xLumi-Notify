@@ -25,6 +25,14 @@
 5. **Lumi 单聊机器人（零依赖 Stream 长连接）**
    - 通过 `/v1.0/gateway/connections/open` 维持原生 WebSocket 长连接，无需额外公网回调入口即可在钉钉单聊对话。
    - 接入 OpenAI 兼容模型与工具调用：本地直读 SQLite 查询运维与监控状态，云端复用 `DINGTALK_APP_KEY`/`SECRET` 直调钉钉 AI 表格（项目清单读写）与钉钉待办（查询/创建/完成）。
+6. **通知类型注册表与主动探活**
+   - `dingtalk.py` 的 `TYPE_STYLES` 按事件类型最长前缀匹配出整套卡片版式：`deploy.*`、`monitor.*`、`backup.*`、`heartbeat.*`、`service.*`（含 `service.cert_expiring`）、`task.*`、`review.pending`、`app.notice` 各有专属配色、图标、四格字段与按钮；未登记的类型按 `severity` 兜底，兜底也不再拿原始 `event_type` 字符串充当字段值。
+   - 心跳成功默认静默；`alert_on_success`（或全局 `XLUMI_NOTIFY_ALERT_ON_SUCCESS`）打开后每次成功出绿卡。
+   - `kind: "probe"` 的 monitor 主动 GET 白名单地址并按 `probe_interval_seconds` 节流：连续失败达 `failure_threshold` 才报 `service.down`，恢复报 `service.up`，证书剩余 ≤ `cert_expiry_days` 报 `service.cert_expiring`（stdlib `ssl` 读 `notAfter`）。
+7. **ECS 备份与证书到期**
+   - [scripts/report-ecs-backup.sh](scripts/report-ecs-backup.sh) 通用上报器（`--best-effort` 时上报失败不影响备份本身），配套 [scripts/xlumi-pg-backup.sh](scripts/xlumi-pg-backup.sh)（PG 仍以 `postgres` 身份 dump，失败删半成品）与 [scripts/lumine-sqlite-backup](scripts/lumine-sqlite-backup)（修掉 `.backup` 失败被吞、进而产出 0 字节「成功」备份的缺陷）。
+   - [scripts/check-tls-expiry.py](scripts/check-tls-expiry.py) 每日检查白名单域名证书，剩余 ≤14 天推 `service.cert_expiring`。
+   - 业务仓库接入同一组变量（`XLUMI_NOTIFY_TOKEN` + `XLUMI_NOTIFY_URL`，缺 token 静默跳过）：ETScaper 报 `task.finished`/`task.failed`（出锁投递），Polumix 报 `review.pending`，xLumi 报 `app.notice`（只发摘要，不含留言正文与联系方式）。
 
 ## 本地快速启动（无需真实密钥）
 

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Hot-backup the SQLite databases of Polumix / Synconym / IYKYK, verify integrity, then
+# report one backup.succeeded|backup.failed event to xLumi Notify (monitor ecs-sqlite-backup).
+set -euo pipefail
+
+BACKUP_ROOT="/var/backups/lumine-sqlite"
+STAMP="$(date +%Y%m%d)"
+REPORT="${XLUMI_BACKUP_REPORT:-/opt/xlumi-notify/scripts/report-ecs-backup.sh}"
+MONITOR="ecs-sqlite-backup"
+
+backup_one() {
+  local app="$1"
+  local src="$2"
+  local dst_dir="${BACKUP_ROOT}/${app}"
+  local dst="${dst_dir}/${app}-${STAMP}.db"
+  local tmp="${dst}.tmp.$$"
+
+  if [ ! -f "$src" ]; then
+    return 0
+  fi
+
+  mkdir -p "$dst_dir"
+  rm -f "$tmp"
+  if ! sqlite3 "$src" ".timeout 5000" ".backup '${tmp}'"; then
+    echo "sqlite3 .backup failed for ${app}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ ! -s "$tmp" ]; then
+    echo "Backup produced an empty file for ${app}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  local integrity
+  if ! integrity="$(sqlite3 "$tmp" "PRAGMA integrity_check;")"; then
+    echo "Backup integrity check could not run for ${app}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ "$integrity" != "ok" ]; then
+    echo "Backup integrity check failed for ${app}: ${integrity}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$dst"
+  find "$dst_dir" -maxdepth 1 -type f -name "${app}-*.db" -mtime +7 -delete
+}
+
+OK_APPS=()
+FAILED_APPS=()
+SKIPPED_APPS=()
+
+for entry in \
+  "polumix:/var/lib/polumix/app.db" \
+  "synconym:/var/lib/synconym/synconym.db" \
+  "iykyk:/var/lib/iykyk/iykyk.db"; do
+  app="${entry%%:*}"
+  src="${entry#*:}"
+  if [ ! -f "$src" ]; then
+    SKIPPED_APPS+=("$app")
+    continue
+  fi
+  if backup_one "$app" "$src"; then
+    OK_APPS+=("$app")
+  else
+    FAILED_APPS+=("$app")
+  fi
+done
+
+join_by() {
+  local sep="$1"
+  shift
+  local out=""
+  local item
+  for item in "$@"; do
+    if [ -z "$out" ]; then out="$item"; else out="${out}${sep}${item}"; fi
+  done
+  printf '%s' "$out"
+}
+
+describe_ok() {
+  local parts=()
+  local app path size
+  for app in "$@"; do
+    path="${BACKUP_ROOT}/${app}/${app}-${STAMP}.db"
+    if [ -f "$path" ]; then
+      size="$(du -h "$path" 2>/dev/null | cut -f1)"
+      parts+=("${app} ${size}")
+    else
+      parts+=("${app} 无快照")
+    fi
+  done
+  join_by "，" "${parts[@]}"
+}
+
+if [ "${#FAILED_APPS[@]}" -eq 0 ]; then
+  summary="SQLite 热备完成：$(describe_ok "${OK_APPS[@]}")"
+  if [ "${#SKIPPED_APPS[@]}" -gt 0 ]; then
+    summary="${summary}（未找到源库：$(join_by "、" "${SKIPPED_APPS[@]}")）"
+  fi
+  "$REPORT" --monitor "$MONITOR" --status succeeded \
+    --event-id "sqlite-backup-${STAMP}-ok" \
+    --project "infra" \
+    --snapshot "$BACKUP_ROOT" \
+    --summary "$summary" \
+    --best-effort || true
+  exit 0
+fi
+
+summary="SQLite 热备失败：$(join_by "、" "${FAILED_APPS[@]}")"
+ok_text=""
+if [ "${#OK_APPS[@]}" -gt 0 ]; then
+  ok_text="$(describe_ok "${OK_APPS[@]}")"
+fi
+[ -n "$ok_text" ] || ok_text="无"
+summary="${summary}（成功：${ok_text}）"
+"$REPORT" --monitor "$MONITOR" --status failed \
+  --event-id "sqlite-backup-${STAMP}-fail" \
+  --project "infra" \
+  --summary "$summary" \
+  --best-effort || true
+echo "sqlite backup failed: ${FAILED_APPS[*]}" >&2
+exit 1
