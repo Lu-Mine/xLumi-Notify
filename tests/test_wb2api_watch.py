@@ -111,14 +111,17 @@ class TestLowCredits(_WatchCase):
         self.assertIn("third 20", events[0].summary)
         self.assertIn("另有 1 个仍在低位", events[0].summary)
 
-    def test_same_account_does_not_repeat_within_cooldown(self) -> None:
+    def test_account_never_repeats_while_staying_low_even_after_24h(self) -> None:
         view = _credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 98}])
         self.poll(_FakeClient(view))
-        # 余额继续掉（98 → 60）也不重复报
+        # 余额继续掉（98 → 60）也不重复报……
         self.assertEqual(self.poll(_FakeClient(_credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 60}]))), [])
-        # 冷却过后仍然是低余额：再提醒一次
+        # ……过了 24h 也不报：每天只 +100，提醒了也缓解不了，按时间重报毫无意义
         self.clock.advance(hours=25)
-        events = self.poll(_FakeClient(_credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 60}])))
+        self.assertEqual(self.poll(_FakeClient(_credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 60}]))), [])
+        # 只有先恢复、再跌破才算新事件
+        self.poll(_FakeClient(_credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 150}])))
+        events = self.poll(_FakeClient(_credits_view(accounts=[{"uid": "u-2", "nickname": "second", "credits": 90}])))
         self.assertEqual([e.event_type for e in events], ["wb2api.credits_low"])
 
 
@@ -137,7 +140,7 @@ class TestExpiry(_WatchCase):
             expiring_total=total,
         )
 
-    def test_expiry_alert_once_per_batch(self) -> None:
+    def test_expiry_only_fires_on_genuinely_new_dates(self) -> None:
         events = self.poll(_FakeClient(self._view(210)))
         self.assertEqual([e.event_type for e in events], ["wb2api.expiry_soon"])
         self.assertIn("到期 210 分", events[0].summary)
@@ -145,18 +148,15 @@ class TestExpiry(_WatchCase):
         self.assertEqual(self.poll(_FakeClient(self._view(210))), [])
         # 金额漂移（210 → 260）但到期日期没变：不算新情况，不重复报
         self.assertEqual(self.poll(_FakeClient(self._view(260))), [])
-        # 冷却过后、且真的多了一批新的到期日（12-14）才再报一次
+        # 过了 24h、日期还是没变：依然不报
         self.clock.advance(hours=25)
-        events = self.poll(_FakeClient(self._view(260, days_left="2026-12-14")))
-        self.assertEqual([e.event_type for e in events], ["wb2api.expiry_soon"])
+        self.assertEqual(self.poll(_FakeClient(self._view(260))), [])
 
-    def test_expiry_respects_cooldown_even_for_a_new_batch(self) -> None:
+    def test_expiry_new_date_batch_fires_once(self) -> None:
         self.poll(_FakeClient(self._view(210)))
         events = self.poll(_FakeClient(self._view(260, days_left="2026-12-14")))
-        self.assertEqual(events, [])
-        self.clock.advance(hours=25)
-        events = self.poll(_FakeClient(self._view(260, days_left="2026-12-15")))
         self.assertEqual([e.event_type for e in events], ["wb2api.expiry_soon"])
+        self.assertEqual(self.poll(_FakeClient(self._view(260, days_left="2026-12-14"))), [])
 
     def test_below_alert_threshold_stays_quiet(self) -> None:
         events = self.poll(_FakeClient(self._view(45)))
@@ -226,8 +226,8 @@ class TestDisabled(_WatchCase):
         raw = self.store.get_state(STATE_KEY)
         self.assertIsNotNone(raw)
         state = json.loads(raw or "{}")
-        self.assertEqual(state["low_uids"], ["u-1"])
-        self.assertEqual(WatchState.load(self.store).low_uids, ["u-1"])
+        self.assertEqual(list(state["low_alerted"]), ["u-1"])
+        self.assertEqual(list(WatchState.load(self.store).low_alerted), ["u-1"])
 
 
 if __name__ == "__main__":

@@ -30,9 +30,10 @@ _LOCAL_TZ = timezone(timedelta(hours=8))
 
 @dataclass
 class WatchState:
-    low_uids: list[str] = field(default_factory=list)
-    # uid → 上次为它报低余额的时间（同一账号在冷却期内不再重复报）
+    # uid → 本轮「低余额事件」首次报出的时间；只用来记住已经报过，不按时间重报。
+    # 账号回到阈值以上就从这里删掉，下次再跌破才算新事件。
     low_alerted: dict[str, str] = field(default_factory=dict)
+    # 窗口内的到期日期集合；集合变化 = 出现新批次，才值得再报一次。
     expiry_key: str = ""
     expiry_alerted_at: str = ""
     job_id: str = ""
@@ -51,9 +52,12 @@ class WatchState:
         if not isinstance(data, dict):
             return cls()
         alerted = data.get("low_alerted")
+        if not isinstance(alerted, dict):
+            # 兼容旧状态：只有 low_uids 的那一版，视为「已经报过」
+            stamp = str(data.get("expiry_alerted_at") or "")
+            alerted = {str(uid): stamp for uid in data.get("low_uids") or []}
         return cls(
-            low_uids=[str(uid) for uid in data.get("low_uids") or []],
-            low_alerted={str(k): str(v) for k, v in (alerted or {}).items()} if isinstance(alerted, dict) else {},
+            low_alerted={str(k): str(v or "") for k, v in alerted.items()},
             expiry_key=str(data.get("expiry_key") or ""),
             expiry_alerted_at=str(data.get("expiry_alerted_at") or ""),
             job_id=str(data.get("job_id") or ""),
@@ -66,7 +70,6 @@ class WatchState:
             STATE_KEY,
             json.dumps(
                 {
-                    "low_uids": self.low_uids,
                     "low_alerted": self.low_alerted,
                     "expiry_key": self.expiry_key,
                     "expiry_alerted_at": self.expiry_alerted_at,
@@ -104,8 +107,8 @@ def poll_wb2api_alerts(
         view = None
 
     if isinstance(view, dict) and view.get("total_credits") is not None:
-        events.extend(_low_credit_events(view, config, state, now_iso, bucket, clock.now()))
-        events.extend(_expiry_events(view, config, state, now_iso, bucket, clock.now()))
+        events.extend(_low_credit_events(view, config, state, now_iso, bucket))
+        events.extend(_expiry_events(view, config, state, now_iso, bucket, now))
 
     if ops is not None:
         events.extend(_automation_events(store, ops, config, state, now_iso, bucket, now))
@@ -115,55 +118,41 @@ def poll_wb2api_alerts(
     return events
 
 
-def _cooldown_elapsed(last_iso: str, now: datetime, cooldown_hours: float) -> bool:
-    if not last_iso:
-        return True
-    from .wb2api import _parse_local_day
-
-    last = _parse_local_day(last_iso)
-    if last is None:
-        return True
-    if last.tzinfo is None:
-        return True
-    return (now - last).total_seconds() >= cooldown_hours * 3600
-
-
 def _low_credit_events(
     view: dict[str, Any],
     config: Wb2apiConfig,
     state: WatchState,
     now_iso: str,
     bucket: str,
-    now: datetime,
 ) -> list[NormalizedEvent]:
-    """低余额：只对「新变低」的账号报一次，同一账号在冷却期内不再重复提醒。"""
+    """低余额：只在「账号从健康跌破阈值」这个边沿报一次，绝不再按时间重报。
+
+    每天只涨 100 分，24h 后再报一次毫无意义——主人看到时也无法立刻缓解。
+    所以状态里记的是「哪些号已经报过」，账号回到阈值以上才把它从账本里划掉；
+    只有在那之后再次跌破，才算新事件。
+    """
     rows = [row for row in view.get("accounts") or [] if isinstance(row, dict)]
     low = sorted(
         (row for row in rows if int(row.get("credits") or 0) < config.low_credit_threshold),
         key=lambda row: int(row.get("credits") or 0),
     )
-    low_uids = [str(row.get("uid") or "") for row in low]
-    previous = list(state.low_uids)
-    state.low_uids = low_uids
+    low_uids = {str(row.get("uid") or "") for row in low}
 
-    # 已经恢复的账号从冷却表里摘掉；仍在低的保留上次提醒时间
-    state.low_alerted = {uid: ts for uid, ts in state.low_alerted.items() if uid in low_uids}
+    # 已经恢复的账号从账本划掉；这样它下次再跌破才会重新提醒
+    recovered = [uid for uid in state.low_alerted if uid not in low_uids]
+    for uid in recovered:
+        state.low_alerted.pop(uid, None)
 
-    fresh: list[dict[str, Any]] = []
-    for row in low:
-        uid = str(row.get("uid") or "")
-        last = state.low_alerted.get(uid, "")
-        if _cooldown_elapsed(last, now, config.alert_cooldown_hours):
-            fresh.append(row)
-            state.low_alerted[uid] = now_iso
-
+    fresh = [row for row in low if str(row.get("uid") or "") not in state.low_alerted]
     if fresh:
+        for row in fresh:
+            state.low_alerted[str(row.get("uid") or "")] = now_iso
         named = "、".join(f"{row.get('nickname')} {row.get('credits')}" for row in fresh[:MAX_NAMED_ACCOUNTS])
         more = f" 等 {len(fresh)} 个" if len(fresh) > MAX_NAMED_ACCOUNTS else ""
         steady = len(low) - len(fresh)
         summary = f"{len(fresh)} 个账号跌破 {config.low_credit_threshold} 分：{named}{more}"
         if steady:
-            summary += f"（另有 {steady} 个仍在低位，已提醒过不再重复）"
+            summary += f"（另有 {steady} 个仍在低位，之前已提醒过）"
         return [
             NormalizedEvent(
                 source_id="wb2api",
@@ -183,7 +172,23 @@ def _low_credit_events(
                 },
             )
         ]
-    if previous and not low:
+
+    if recovered and low_uids:
+        # 有账号恢复了但还有别的在低位：只发一条「部分恢复」，不重复催
+        return [
+            NormalizedEvent(
+                source_id="wb2api",
+                event_key=f"wb2api:credits_partial_ok:{bucket}",
+                event_type="wb2api.credits_ok",
+                environment="prod",
+                severity="recovery",
+                title="wb2api 部分账号积分恢复",
+                summary=f"{len(recovered)} 个账号已回到阈值以上；其余 {len(low)} 个仍在低位，不再重复提醒",
+                occurred_at=now_iso,
+                meta={"project_id": "infra", "recovered_count": len(recovered), "still_low": len(low)},
+            )
+        ]
+    if recovered and not low:
         return [
             NormalizedEvent(
                 source_id="wb2api",
@@ -191,11 +196,8 @@ def _low_credit_events(
                 event_type="wb2api.credits_ok",
                 environment="prod",
                 severity="recovery",
-                title="wb2api 账号积分回到阈值以上",
-                summary=(
-                    f"已无账号低于 {config.low_credit_threshold} 分，"
-                    f"总积分 {view.get('total_credits')}"
-                ),
+                title="wb2api 账号积分全部恢复",
+                summary=f"已无账号低于 {config.low_credit_threshold} 分，总积分 {view.get('total_credits')}",
                 occurred_at=now_iso,
                 meta={"project_id": "infra", "threshold": config.low_credit_threshold},
             )
@@ -211,7 +213,7 @@ def _expiry_events(
     bucket: str,
     now: datetime,
 ) -> list[NormalizedEvent]:
-    """积分到期：按「到期日期集合」判新批次，金额漂移不算新情况，且有冷却。"""
+    """积分到期：只在窗口内出现新到期批次时报一次，金额漂移与固定日期都不重报。"""
     rows = [row for row in view.get("accounts") or [] if isinstance(row, dict)]
     expiring = [row for row in rows if int(row.get("expiring_within_days") or 0) > 0]
     total = int(view.get("expiring_within_days") or 0)
@@ -241,8 +243,6 @@ def _expiry_events(
     if key == state.expiry_key:
         return []
     state.expiry_key = key
-    if not _cooldown_elapsed(state.expiry_alerted_at, now, config.alert_cooldown_hours):
-        return []
     state.expiry_alerted_at = now_iso
     nearest = dates[0] if dates else "-"
     detail = "、".join(
