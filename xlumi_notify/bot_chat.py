@@ -32,6 +32,15 @@ WIKI_INDEX_TTL_SECONDS = 180.0
 WIKI_INDEX_MAX_NODES = 200
 WIKI_INDEX_MAX_DEPTH = 3
 
+# 精确匹配的取消指令：发这些词即可打断当前正在生成的回复。
+CANCEL_COMMANDS = frozenset(
+    {"停", "停止", "取消", "停一下", "别答了", "别发了", "打断", "cancel", "stop"}
+)
+
+
+class _TurnCancelled(Exception):
+    """当前回复轮次被主人打断。"""
+
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PROJECT_CATEGORIES = ("工作", "学习", "生活")
 VALID_TRACKING_MODES = ("自动追踪", "手动维护")
@@ -2082,13 +2091,20 @@ def parse_sse_chat_stream(
     lines: Iterable[bytes | str],
     *,
     on_text_delta: Callable[[str, str], None] | None = None,
+    cancel_event: Any | None = None,
 ) -> dict[str, Any]:
-    """Parse an OpenAI-compatible SSE chat completion stream (content deltas + incremental tool_calls)."""
+    """Parse an OpenAI-compatible SSE chat completion stream (content deltas + incremental tool_calls).
+
+    ``cancel_event`` (a threading.Event) aborts reading early when set, so a
+    long generation can be interrupted without waiting for the model to finish.
+    """
     content_parts: list[str] = []
     tool_calls_by_index: dict[int, dict[str, Any]] = {}
     emitted_text = False
 
     for raw_line in lines:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _TurnCancelled()
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         line = line.strip()
         if not line or line.startswith(":"):
@@ -2142,7 +2158,7 @@ def parse_sse_chat_stream(
         piece = delta.get("content")
         if isinstance(piece, str) and piece:
             content_parts.append(piece)
-            if on_text_delta is not None and not tool_calls_by_index:
+            if on_text_delta is not None:
                 full_so_far = "".join(content_parts)
                 if emitted_text or full_so_far.strip():
                     emitted_text = True
@@ -2225,6 +2241,7 @@ class OpenAIChatClient:
         tools: list[dict[str, Any]] | None = None,
         *,
         on_text_delta: Callable[[str, str], None] | None = None,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         """Stream a chat completion via SSE, assembling tool_calls and forwarding text deltas."""
         req = self._build_request(messages, tools=tools, stream=True)
@@ -2240,7 +2257,7 @@ class OpenAIChatClient:
                         if text.strip():
                             on_text_delta(text, text)
                 return parsed if isinstance(parsed, dict) else {"choices": []}
-            return parse_sse_chat_stream(resp, on_text_delta=on_text_delta)
+            return parse_sse_chat_stream(resp, on_text_delta=on_text_delta, cancel_event=cancel_event)
 
 
 WIDE_PREFER_TOOLS = frozenset(
@@ -2381,6 +2398,57 @@ class ChatCardSession:
             )
         except Exception as exc:
             logger.warning("Failed to update chat card status (%s): %s", self.out_track_id, exc)
+
+    def push_progress(self, text: str) -> None:
+        """Show a visible progress line on the card during long tool/LLM phases.
+
+        Unlike set_status (a small grey status line that is easy to miss), this
+        writes into the streaming content channel so the user sees movement.
+        It is a placeholder: once the model starts emitting real text it is
+        overwritten by normal streaming frames.
+        """
+        if self.start_failed or not self.started or self.has_streamed:
+            return
+        cleaned = (text or "").strip()[:80]
+        if not cleaned or cleaned == self._last_status_text:
+            return
+        self._last_status_text = cleaned
+        try:
+            self._cloud.stream_chat_card(
+                out_track_id=self.out_track_id,
+                content=f"⏳ {cleaned}",
+                is_finalize=False,
+                is_error=False,
+            )
+        except Exception as exc:
+            logger.warning("Failed to push chat card progress (%s): %s", self.out_track_id, exc)
+
+    def finish_cancelled(self) -> None:
+        """Mark the card as a user-cancelled reply instead of a failure."""
+        self._stop_flusher()
+        if not self.started:
+            return
+        text = "已停止。"
+        try:
+            self._cloud.stream_chat_card(
+                out_track_id=self.out_track_id,
+                content=text,
+                is_finalize=True,
+                is_error=False,
+            )
+        except Exception as exc:
+            logger.warning("Failed to finalize cancelled chat card (%s): %s", self.out_track_id, exc)
+        last_msg_i18n = json.dumps({"ZH_CN": text, "zh_CN": text}, ensure_ascii=False)
+        params = {
+            **self._layout_params(self._wide_layout),
+            "flowStatus": AI_CARD_STATUS_FINISHED,
+            "content": text,
+            "summary": text,
+            "sys_lastMessageI18n": last_msg_i18n,
+            **self._action_params(),
+        }
+        self._cloud.update_chat_card(out_track_id=self.out_track_id, card_params=params)
+        self.flow_status = AI_CARD_STATUS_FINISHED
 
     def record_tool_action(self, tool_name: str, result: dict[str, Any]) -> None:
         """Record at most one restrained link button when AI Table or Wiki was actually accessed."""
@@ -2708,6 +2776,25 @@ class BotChatHandler:
         self._lock = threading.Lock()
         self._seen_msg_ids: collections.deque[str] = collections.deque(maxlen=256)
         self._sessions: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        # 每个用户当前正在生成的 turn；cancel_current_turn 置位后由生成循环检查中止。
+        self._active_turns: dict[str, threading.Event] = {}
+
+    def _is_cancel_command(self, text: str) -> bool:
+        return text.strip().lower() in CANCEL_COMMANDS
+
+    def cancel_current_turn(self, user_id: str) -> bool:
+        """Request cancellation of this user's in-flight turn. Returns True if one was running."""
+        with self._lock:
+            event = self._active_turns.get(user_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    @staticmethod
+    def _raise_if_cancelled(event: threading.Event) -> None:
+        if event.is_set():
+            raise _TurnCancelled()
 
     def _is_duplicate_msg(self, msg_id: str) -> bool:
         if not msg_id:
@@ -2959,12 +3046,14 @@ class BotChatHandler:
         *,
         stream: bool,
         on_text_delta: Callable[[str, str], None] | None,
+        cancel_event: Any | None = None,
     ) -> dict[str, Any]:
         if stream and hasattr(self._llm, "stream_complete"):
             return self._llm.stream_complete(
                 messages,
                 tools=BOT_TOOL_DEFINITIONS,
                 on_text_delta=on_text_delta,
+                cancel_event=cancel_event,
             )
         return self._llm.complete(messages, tools=BOT_TOOL_DEFINITIONS)
 
@@ -2995,58 +3084,85 @@ class BotChatHandler:
             {"role": "user", "content": cleaned},
         ]
 
+        cancel_event = threading.Event()
+        with self._lock:
+            self._active_turns[user_id] = cancel_event
+
         on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
-        for _ in range(MAX_TOOL_ROUNDS):
-            try:
-                resp = self._call_llm(messages, stream=(card is not None), on_text_delta=on_delta)
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")[:200]
-                logger.warning("Bot LLM HTTP %s: %s", exc.code, err_body)
-                return (f"调用模型失败（HTTP {exc.code}），请稍后重试。", True)
-            except Exception as exc:
-                logger.warning("Bot LLM call failed: %s", exc)
-                return (f"调用模型异常：{str(exc)[:160]}", True)
+        try:
+            if card is not None:
+                card.push_progress("正在思考…")
+            for round_idx in range(MAX_TOOL_ROUNDS):
+                self._raise_if_cancelled(cancel_event)
+                try:
+                    resp = self._call_llm(
+                        messages,
+                        stream=(card is not None),
+                        on_text_delta=on_delta,
+                        cancel_event=cancel_event,
+                    )
+                except _TurnCancelled:
+                    raise
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:200]
+                    logger.warning("Bot LLM HTTP %s: %s", exc.code, err_body)
+                    return (f"调用模型失败（HTTP {exc.code}），请稍后重试。", True)
+                except Exception as exc:
+                    logger.warning("Bot LLM call failed: %s", exc)
+                    return (f"调用模型异常：{str(exc)[:160]}", True)
 
-            choices = resp.get("choices") or []
-            if not choices:
-                return ("模型未返回有效内容。", True)
-            msg = choices[0].get("message") or {}
-            tool_calls = msg.get("tool_calls") or []
+                self._raise_if_cancelled(cancel_event)
+                choices = resp.get("choices") or []
+                if not choices:
+                    return ("模型未返回有效内容。", True)
+                msg = choices[0].get("message") or {}
+                tool_calls = msg.get("tool_calls") or []
 
-            if not tool_calls:
-                reply_text = str(msg.get("content") or "").strip() or "（无文本回复）"
-                break
+                if not tool_calls:
+                    reply_text = str(msg.get("content") or "").strip() or "（无文本回复）"
+                    break
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content") or "",
-                    "tool_calls": tool_calls,
-                }
-            )
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                fn_name = str(fn.get("name") or "")
-                fn_args = str(fn.get("arguments") or "{}")
-                if card is not None:
-                    hint = TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…")
-                    card.mark_tool_used(tool_name=fn_name, status_text=hint)
-                    card.set_status(hint)
-                result = self._execute_tool(user_id, fn_name, fn_args)
-                if card is not None:
-                    card.record_tool_action(fn_name, result)
                 messages.append(
                     {
-                        "role": "tool",
-                        "tool_call_id": str(tc.get("id") or fn_name),
-                        "content": json.dumps(result, ensure_ascii=False),
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                        "tool_calls": tool_calls,
                     }
                 )
-            if card is not None:
-                card.set_status("正在整理回复…")
-        else:
-            reply_text = "工具调用轮次过多，请把问题拆分后再试。"
+                for tc_idx, tc in enumerate(tool_calls):
+                    self._raise_if_cancelled(cancel_event)
+                    fn = tc.get("function") or {}
+                    fn_name = str(fn.get("name") or "")
+                    fn_args = str(fn.get("arguments") or "{}")
+                    if card is not None:
+                        hint = TOOL_STATUS_HINTS.get(fn_name, "正在查询数据…")
+                        card.mark_tool_used(tool_name=fn_name, status_text=hint)
+                        card.set_status(hint)
+                        total = len(tool_calls)
+                        suffix = f"（{tc_idx + 1}/{total}）" if total > 1 else ""
+                        card.push_progress(f"{hint}{suffix}")
+                    result = self._execute_tool(user_id, fn_name, fn_args)
+                    if card is not None:
+                        card.record_tool_action(fn_name, result)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id") or fn_name),
+                            "content": json.dumps(result, ensure_ascii=False),
+                        }
+                    )
+                if card is not None:
+                    card.set_status("正在整理回复…")
+                    card.push_progress("正在整理回复…")
+            else:
+                reply_text = "工具调用轮次过多，请把问题拆分后再试。"
+        except _TurnCancelled:
+            raise
+        finally:
+            with self._lock:
+                if self._active_turns.get(user_id) is cancel_event:
+                    self._active_turns.pop(user_id, None)
 
         new_history = [*history, {"role": "user", "content": cleaned}, {"role": "assistant", "content": reply_text}]
         self._save_history(user_id, new_history)
@@ -3054,8 +3170,11 @@ class BotChatHandler:
 
     def generate_reply(self, user_id: str, user_text: str) -> str:
         """Run multi-step tool-calling chat completion and return assistant reply."""
-        reply_text, _ = self._run_chat_turn(user_id, user_text, card=None)
-        return reply_text
+        try:
+            reply_text, _ = self._run_chat_turn(user_id, user_text, card=None)
+            return reply_text
+        except _TurnCancelled:
+            return "已停止当前回复。"
 
     def handle_stream_message(
         self,
@@ -3088,12 +3207,23 @@ class BotChatHandler:
 
         target_user_id = sender_staff_id or (self.config.dingtalk.oto_user_ids[0] if self.config.dingtalk.oto_user_ids else "")
         is_reset_cmd = self._is_reset_command(user_text)
+        is_cancel_cmd = self._is_cancel_command(user_text)
 
         def _send_plain_text(text: str) -> None:
             if self._custom_reply_fn:
                 self._reply_fn(session_webhook, text)
             else:
                 send_session_webhook_reply(session_webhook, text, msgtype="text")
+
+        # 取消要即时生效：直接置位运行中 turn 的 event，不走后台排队。
+        if is_cancel_cmd:
+            cancelled = self.cancel_current_turn(sender_staff_id or "default")
+            if session_webhook:
+                try:
+                    _send_plain_text("已停止当前回复。" if cancelled else "当前没有正在进行的回复。")
+                except Exception as exc:
+                    logger.warning("Failed to send cancel ack: %s", exc)
+            return (200, {"ok": True, "cancelled": cancelled})
 
         def _run() -> None:
             if is_reset_cmd:
@@ -3132,8 +3262,7 @@ class BotChatHandler:
                         card.fail(reply)
                     else:
                         card.finish(reply)
-                elif (
-                    session_webhook
+                elif (                    session_webhook
                     and (is_error or (card is not None and card.start_failed) or (is_short_plain_reply(reply) and (card is None or not card.has_action)))
                 ):
                     if is_error or is_short_plain_reply(reply):
@@ -3151,6 +3280,17 @@ class BotChatHandler:
                         self._reply_fn(session_webhook, normalize_chat_markdown(reply))
                 elif session_webhook:
                     self._reply_fn(session_webhook, normalize_chat_markdown(reply))
+            except _TurnCancelled:
+                if card is not None and card.started:
+                    try:
+                        card.finish_cancelled()
+                    except Exception:
+                        logger.exception("Failed to mark DingTalk chat card as cancelled")
+                elif session_webhook:
+                    try:
+                        _send_plain_text("已停止当前回复。")
+                    except Exception:
+                        logger.warning("Failed to send cancel ack via sessionWebhook")
             except Exception as exc:
                 logger.exception("Failed to process DingTalk bot chat reply")
                 if card is not None and card.started:

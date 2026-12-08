@@ -14,9 +14,12 @@ from xlumi_notify.bot_chat import (
     AI_CARD_STATUS_PROCESSING,
     BOT_SYSTEM_PROMPT,
     BOT_TOOL_DEFINITIONS,
+    CANCEL_COMMANDS,
     BotChatHandler,
+    ChatCardSession,
     DingTalkCloudClient,
     TOOL_STATUS_HINTS,
+    _TurnCancelled,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
     is_short_plain_reply,
@@ -559,6 +562,7 @@ class _FakeStreamingLLM:
         tools: list[dict[str, Any]] | None = None,
         *,
         on_text_delta: Any = None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
         self.calls.append(list(messages))
         turn = self._turns.pop(0)
@@ -632,6 +636,48 @@ class TestStreamingAICard(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0][0], "### 结论\n")
         self.assertEqual(parsed_txt["choices"][0]["message"]["content"], "  \n### 结论\n一切正常。")
+
+    def test_text_delta_emitted_even_with_tool_calls(self) -> None:
+        # 长任务里模型先在工具调用前说话，文本必须照常上屏，不能被 tool_calls 吞掉。
+        stream = [
+            _sse_line({"choices": [{"delta": {"content": "我先查一下，"}}]}),
+            _sse_line(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "id": "c1", "type": "function", "function": {"name": "get_notify_status", "arguments": "{}"}}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            _sse_line({"choices": [{"delta": {"content": "稍等。"}}]}),
+            b"data: [DONE]\n",
+        ]
+        seen: list[str] = []
+        parsed = parse_sse_chat_stream(stream, on_text_delta=lambda p, _f: seen.append(p))
+        self.assertEqual(seen, ["我先查一下，", "稍等。"])
+        self.assertEqual(parsed["choices"][0]["message"]["content"], "我先查一下，稍等。")
+        self.assertEqual(len(parsed["choices"][0]["message"]["tool_calls"]), 1)
+
+    def test_cancel_event_aborts_stream_read(self) -> None:
+        import threading
+
+        cancel = threading.Event()
+        stream = [
+            _sse_line({"choices": [{"delta": {"content": "开头"}}]}),
+            _sse_line({"choices": [{"delta": {"content": "中段"}}]}),
+            b"data: [DONE]\n",
+        ]
+
+        def _cancel_after_first(_piece: str, _full: str) -> None:
+            cancel.set()
+
+        with self.assertRaises(Exception):  # _TurnCancelled
+            parse_sse_chat_stream(stream, on_text_delta=_cancel_after_first, cancel_event=cancel)
 
     def test_ensure_markdown_table_blank_lines(self) -> None:
         raw = "结论如下：\n| 项目 | 状态 |\n| --- | --- |\n| xLumi | 正常 |\n```md\n说明\n| a | b |\n| - | - |\n```"
@@ -832,15 +878,20 @@ class TestStreamingAICard(unittest.TestCase):
             ]
             self.assertIn("正在读取知识库文档…", status_updates)
 
-            # 3) Transition to INPUTING happened before streaming calls
+            # 3) Transition to INPUTING happened before real streaming; progress
+            #    frames may precede it (they are visible placeholders on the card).
             streaming_calls = [c for c in card_calls if c["url"].endswith("/v1.0/card/streaming")]
-            self.assertEqual(len(streaming_calls), 3)  # chunk0 + chunk2 + finalize
-            self.assertFalse(streaming_calls[0]["body"]["isFinalize"])
-            self.assertFalse(streaming_calls[1]["body"]["isFinalize"])
-            self.assertTrue(streaming_calls[2]["body"]["isFinalize"])
-            self.assertTrue(streaming_calls[2]["body"]["isFull"])
+            progress_frames = [c for c in streaming_calls if c["body"]["content"].startswith("⏳")]
+            content_frames = [c for c in streaming_calls if not c["body"]["content"].startswith("⏳")]
+            self.assertTrue(progress_frames)  # long tool phase showed visible progress
+            self.assertIn("正在查阅项目清单", progress_frames[0]["body"]["content"])
+            self.assertEqual(len(content_frames), 3)  # chunk0 + chunk2 + finalize
+            self.assertFalse(content_frames[0]["body"]["isFinalize"])
+            self.assertFalse(content_frames[1]["body"]["isFinalize"])
+            self.assertTrue(content_frames[2]["body"]["isFinalize"])
+            self.assertTrue(content_frames[2]["body"]["isFull"])
             # Table blank line inserted cleanly
-            self.assertIn("详情：\n\n| 项 | 值 |", streaming_calls[2]["body"]["content"])
+            self.assertIn("详情：\n\n| 项 | 值 |", content_frames[2]["body"]["content"])
 
             # 4) Final PUT /v1.0/card/instances sets FINISHED + widened layout (table present) + summary + button
             final_call = card_calls[-1]
@@ -855,15 +906,20 @@ class TestStreamingAICard(unittest.TestCase):
             self.assertEqual(final_params["action_url"], "https://alidocs.dingtalk.com/i/nodes/doc-oidc")
             self.assertIn("btn-detail-light.png", final_params["action_icon_l"])
             self.assertIn("btn-detail-dark.png", final_params["action_icon_d"])
-            # Ensure INPUTING update preceded first streaming call
+            # Ensure INPUTING update preceded first real content frame
             inputing_idx = next(
                 i
                 for i, c in enumerate(card_calls)
                 if c["url"].endswith("/v1.0/card/instances")
                 and c["body"]["cardData"]["cardParamMap"].get("flowStatus") == AI_CARD_STATUS_INPUTING
             )
-            first_stream_idx = next(i for i, c in enumerate(card_calls) if c["url"].endswith("/v1.0/card/streaming"))
-            self.assertLess(inputing_idx, first_stream_idx)
+            first_content_idx = next(
+                i
+                for i, c in enumerate(card_calls)
+                if c["url"].endswith("/v1.0/card/streaming")
+                and not c["body"]["content"].startswith("⏳")
+            )
+            self.assertLess(inputing_idx, first_content_idx)
 
     def test_streaming_card_ordinary_chat_hides_button_and_projects_link(self) -> None:
         recorded_http: list[dict[str, Any]] = []
@@ -1493,6 +1549,121 @@ class TestModelOwnsReply(unittest.TestCase):
         )
         reply = handler.generate_reply("owner1", "还原点是什么，暂停后还会签到吗")
         self.assertEqual(reply, explanation)
+
+
+class TestTurnCancellation(unittest.TestCase):
+    def test_cancel_command_stops_running_turn(self) -> None:
+        import threading
+
+        class _BlockingLLM:
+            is_configured = True
+
+            def __init__(self) -> None:
+                self.calls: list[Any] = []
+
+            def complete(self, messages, tools=None):
+                return {"choices": [{"message": {"content": "不该走这里"}}]}
+
+            def stream_complete(self, messages, tools=None, *, on_text_delta=None, cancel_event=None):
+                self.calls.append(list(messages))
+                # 模拟长任务：边等边吐字，直到 cancel_event 置位。
+                for chunk in range(200):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _TurnCancelled()
+                    if on_text_delta is not None:
+                        on_text_delta("字", "".join(["字"] * (chunk + 1)))
+                    time.sleep(0.01)
+                return {"choices": [{"message": {"content": "不该走到这里"}}]}
+
+        recorded_http: list[dict[str, Any]] = []
+
+        def _fake_http(method: str, url: str, headers, body, timeout: float):
+            recorded_http.append({"method": method, "url": url, "body": body})
+            return (200, {"success": True})
+
+        cfg = AppConfig(
+            dingtalk=DingTalkConfig(
+                mode="app_oto",
+                app_key="app-k",
+                app_secret="app-s",
+                robot_code="app-k",
+                oto_user_ids=("owner1",),
+                chat_card_template_id="chat-tpl-001.schema",
+            ),
+        )
+        clock = FakeClock()
+        cloud = DingTalkCloudClient(
+            cfg.dingtalk,
+            clock=clock,
+            token_manager=_FakeTokenManager(),
+            http_fn=_fake_http,
+        )
+        llm = _BlockingLLM()
+        handler = BotChatHandler(
+            config=cfg,
+            get_status_fn=lambda limit: {"ok": True},
+            cloud_client=cloud,
+            llm_client=llm,  # type: ignore[arg-type]
+            async_card_stream=False,
+        )
+        result: dict[str, Any] = {}
+
+        def _run_turn() -> None:
+            try:
+                card = ChatCardSession(
+                    cloud=cloud,
+                    config=cfg.dingtalk,
+                    user_id="owner1",
+                    template_id="chat-tpl-001.schema",
+                )
+                handler._run_chat_turn("owner1", "帮我跑个很长的任务", card=card)  # noqa: SLF001
+                result["reply"] = "done"
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = type(exc).__name__
+
+        t = threading.Thread(target=_run_turn)
+        t.start()
+        time.sleep(0.15)
+        # 取消命令必须命中正在跑的 turn
+        self.assertTrue(handler.cancel_current_turn("owner1"))
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result.get("error"), "_TurnCancelled")
+        # turn 结束后注册表应清理干净
+        self.assertNotIn("owner1", handler._active_turns)  # noqa: SLF001
+
+    def test_cancel_command_with_no_active_turn(self) -> None:
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
+            get_status_fn=lambda limit: {"ok": True},
+        )
+        self.assertFalse(handler.cancel_current_turn("nobody"))
+
+    def test_cancel_keywords_recognized(self) -> None:
+        for word in ("停", "停止", "取消", "stop", "CANCEL", " 停一下 "):
+            self.assertIn(word.strip().lower(), CANCEL_COMMANDS)
+        self.assertNotIn("取消订单", CANCEL_COMMANDS)
+
+    def test_handle_stream_message_cancel_acks_without_llm(self) -> None:
+        replies: list[str] = []
+        handler = BotChatHandler(
+            config=AppConfig(dingtalk=DingTalkConfig(mode="mock", oto_user_ids=("owner1",))),
+            get_status_fn=lambda limit: {"ok": True},
+            reply_fn=lambda url, text: (replies.append(text) or (200, "{}")),
+        )
+        code, resp = handler.handle_stream_message(
+            {
+                "senderStaffId": "owner1",
+                "msgId": "msg-cancel-1",
+                "msgtype": "text",
+                "text": {"content": "停"},
+                "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=cancel",
+            },
+            background=False,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["cancelled"] is False)
+        self.assertEqual(replies, ["当前没有正在进行的回复。"])
 
 
 if __name__ == "__main__":
