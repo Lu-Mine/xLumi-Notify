@@ -16,7 +16,6 @@ from xlumi_notify.bot_chat import (
     BOT_TOOL_DEFINITIONS,
     BotChatHandler,
     DingTalkCloudClient,
-    TOOL_SCENE_GUIDANCE,
     TOOL_STATUS_HINTS,
     compute_bot_callback_signature,
     ensure_markdown_table_blank_lines,
@@ -1451,61 +1450,12 @@ class TestReplyMarkdownCompaction(unittest.TestCase):
 
 
 class TestPromptLayering(unittest.TestCase):
-    def test_standing_prompt_has_no_scenario_details(self) -> None:
-        # 场景细则不得常驻 system prompt，避免补丁叠加与口径冲突。
-        for keyword in ("wb2api", "12 行", "结论先行", "引用块", "restart_runtime_service", "operate_wb2api"):
+    def test_standing_prompt_stays_minimal(self) -> None:
+        # 常驻 prompt 不塞场景细则、排版规则、confirm 口径，交给模型自己判断。
+        for keyword in ("wb2api", "12 行", "结论先行", "引用块", "restart_runtime_service", "operate_wb2api", "confirm=false"):
             self.assertNotIn(keyword, BOT_SYSTEM_PROMPT)
-        self.assertIn("事实优先", BOT_SYSTEM_PROMPT)
-        self.assertIn("写操作谨慎", BOT_SYSTEM_PROMPT)
-        self.assertIn("进行中 / 已暂停 / 已完成 / 已归档", BOT_SYSTEM_PROMPT)
-
-    def test_scene_guidance_keys_are_registered_tools(self) -> None:
-        names = {item["function"]["name"] for item in BOT_TOOL_DEFINITIONS}
-        self.assertTrue(set(TOOL_SCENE_GUIDANCE).issubset(names))
-        self.assertIn("get_wb2api_status", TOOL_SCENE_GUIDANCE)
-        self.assertIn("operate_wb2api", TOOL_SCENE_GUIDANCE)
-
-    def test_scene_guidance_injected_without_polluting_tool_payload(self) -> None:
-        canon = "**余额 100 分**"
-        stub = _StubWb2api({"summary": "共 100 分", "markdown": canon})
-        fake_llm = _FakeLLM(
-            [
-                {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": "",
-                                "tool_calls": [
-                                    {
-                                        "id": "call_g",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "get_wb2api_status",
-                                            "arguments": json.dumps({"scope": "credits"}),
-                                        },
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"message": {"content": "共 100 分。"}}]},
-            ]
-        )
-        handler = BotChatHandler(
-            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
-            get_status_fn=lambda limit: {"ok": True},
-            wb2api_client=stub,  # type: ignore[arg-type]
-            llm_client=fake_llm,
-        )
-        handler.generate_reply("owner1", "wb2api 积分")
-        call_messages = fake_llm.calls[-1]
-        tool_messages = [m for m in call_messages if m.get("role") == "tool"]
-        self.assertEqual(len(tool_messages), 1)
-        self.assertNotIn("_guidance", json.loads(tool_messages[0]["content"]))
-        guidance_messages = [m for m in call_messages if m.get("role") == "system" and "[场景规则" in m.get("content", "")]
-        self.assertEqual(len(guidance_messages), 1)
-        self.assertIn("get_wb2api_status", guidance_messages[0]["content"])
+        self.assertIn("事实", BOT_SYSTEM_PROMPT)
+        self.assertIn("工具", BOT_SYSTEM_PROMPT)
 
 
 class TestModelOwnsReply(unittest.TestCase):
@@ -1543,46 +1493,6 @@ class TestModelOwnsReply(unittest.TestCase):
         )
         reply = handler.generate_reply("owner1", "还原点是什么，暂停后还会签到吗")
         self.assertEqual(reply, explanation)
-
-    def test_output_guidance_injected_with_every_tool_result(self) -> None:
-        stub = _StubWb2api({"summary": "共 100 分"})
-        fake_llm = _FakeLLM(
-            [
-                {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": "",
-                                "tool_calls": [
-                                    {
-                                        "id": "call_g",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "get_wb2api_status",
-                                            "arguments": json.dumps({"scope": "credits"}),
-                                        },
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                },
-                {"choices": [{"message": {"content": "共 100 分。"}}]},
-            ]
-        )
-        handler = BotChatHandler(
-            config=AppConfig(dingtalk=DingTalkConfig(mode="mock")),
-            get_status_fn=lambda limit: {"ok": True},
-            wb2api_client=stub,  # type: ignore[arg-type]
-            llm_client=fake_llm,
-        )
-        handler.generate_reply("owner1", "wb2api 积分")
-        call_messages = fake_llm.calls[-1]
-        tool_messages = [m for m in call_messages if m.get("role") == "tool"]
-        output_guidance = [m for m in call_messages if m.get("role") == "system" and "输出约定" in m.get("content", "")]
-        self.assertEqual(len(tool_messages), 1)
-        self.assertEqual(len(output_guidance), 1)
-        self.assertIn("自己组织语言", output_guidance[0]["content"])
 
 
 if __name__ == "__main__":

@@ -82,45 +82,7 @@ BOT_SYSTEM_PROMPT = (
     "职责与硬边界：\n"
     "- 你负责项目现状核查、知识库检索与受控维护、线上服务巡检与排障、白名单受控运维动作、待办与项目清单治理；\n"
     "- 严禁执行任意 shell 或修改任何业务源码/配置；收到“写代码、改业务逻辑、修 bug 改源码、加功能、提交代码”类开发需求时，明确回复这类开发任务交由编码 Agent 处理，并可顺手帮主人新建带 [项目前缀] 的钉钉待办，或整理排查上下文（日志摘要、相关 commit、报错现象）。\n"
-    "通用规则：\n"
-    "- 事实优先：回答项目现状、最新进度、服务健康、用量余额等，一律先调用工具拿真实数据再回答，禁止编造或凭印象估算；拿不到就直说没有。\n"
-    "- 写操作谨慎：会改动线上状态或数据的操作（项目清单、待办、知识库、面板、服务重启、CI 重跑），先讲清将改什么与影响；凡是提供 confirm 参数的工具，默认 confirm=false 只做预检，只有主人明确下达执行指令或二次确认后才 confirm=true 真正执行，执行后按回执说明结果与回滚方式。\n"
-    "- 项目状态只有四种：进行中 / 已暂停 / 已完成 / 已归档；各状态定义与追踪口径（自动追踪 / 手动维护）以知识库根目录《工作台与项目状态约定》为准，需要时调 search_wiki_docs 检索再 read_wiki_doc 读取正文。"
-)
-
-# 场景规则随对应工具的结果一起注入，只有用到该工具时才进模型上下文。
-TOOL_SCENE_GUIDANCE: dict[str, str] = {
-    "list_projects": (
-        "项目现状口径：回答项目“实际情况 / 最新进度 / 是否正常”时，"
-        "先调现实探针（inspect_runtime_status / probe_service_health / get_repo_activity / get_notify_status）取真实运行态，"
-        "再对照本工具的项目清单，不得只复述表格旧文字；表格明显滞后于现实时直指差异并询问是否同步更新。"
-    ),
-    "update_project_progress": (
-        "改项目状态口径：先核查该项目最新现实状态与未完成待办（list_todos）；"
-        "若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理。"
-    ),
-    "create_todo": "新建具体项目的待办时，标题带对应项目前缀（如 [ETScaper] ...）。",
-    "search_wiki_docs": (
-        "知识库查阅优先用本工具按关键词全库检索，再用 read_wiki_doc 读正文；"
-        "禁止覆盖已有文档正文或删除节点，主人提出覆盖或删除时只说明影响并提示先在对话中确认。"
-    ),
-    "read_wiki_doc": "知识库查阅禁止覆盖已有文档正文或删除节点；主人提出覆盖或删除时只说明影响并提示先在对话中确认。",
-    "get_wb2api_status": (
-        "wb2api 查询口径：积分、token、百分比、耗时一律照抄工具返回值与 summary，禁止凭印象估算或自行外推；"
-        "工具返回 error 时如实区分「未配置」与「面板不可达」。本工具只读，不要提议由你直接改面板账号权重、配置或签到。"
-    ),
-    "operate_wb2api": (
-        "面板操作口径：未获明确指令时一律 confirm=false 只做预检，并把「将改哪个号 / 哪些阈值、什么时候还原」讲清楚；"
-        "主人明确说了「跑 / 暂停 / 按这个来」才 confirm=true；执行后按回执说明结果与回滚方式，不追加下一轮写动作。"
-        "业务语义：pause 只关「参与选号」，签到 / 保活 / 余额刷新照常；还原点是先烧阈值到点自动还原的时间。"
-    ),
-}
-
-# 输出约定：随每次工具结果注入，让模型自己规整语言，而不是靠代码事后改写正文。
-TOOL_OUTPUT_GUIDANCE = (
-    "输出约定：工具返回的数据是素材，按用户问题自己组织语言回答，先直接回答问题再用数据支撑，"
-    "不要把工具里的整段 markdown 照搬当回复；数字照抄不估算，同组数字只写一次；"
-    "用户问的是概念、机制或操作后果时，直接解释，不要罗列无关的指标数字。"
+    "涉及线上状态、进度、用量等事实问题，先调工具取真实数据再回答，不要凭印象编造。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -529,7 +491,7 @@ BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "operate_wb2api",
-            "description": "对 WorkBuddy2API（wb2api）面板做受控操作：跑一遍日常自动化（签到→旅行→活跃→保活→成长任务→余额刷新）、按号暂停或恢复参与选号、为快过期积分调度路由与阈值并在到期后自动还原、查看或还原本服务挂着的调度。写动作必须先 confirm=false 预检并说明将改什么，主人明确下令后才 confirm=true。",
+            "description": "对 WorkBuddy2API（wb2api）面板做受控操作：跑一遍日常自动化（签到→旅行→活跃→保活→成长任务→余额刷新）、按号暂停或恢复参与选号、为快过期积分调度路由与阈值并在到期后自动还原、查看或还原本服务挂着的调度。写动作必须先 confirm=false 预检并说明将改什么，主人明确下令后才 confirm=true。业务语义：pause_account 只关「参与选号」，签到 / 保活 / 余额刷新照常、不计故障，不是停用账号；burn_expiring 的还原点是先烧阈值到期后自动还原的时间；revert 还原本服务改过的配置与暂停。",
             "parameters": {
                 "type": "object",
                 "required": ["action"],
@@ -3081,10 +3043,6 @@ class BotChatHandler:
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
-                messages.append({"role": "system", "content": TOOL_OUTPUT_GUIDANCE})
-                guidance = TOOL_SCENE_GUIDANCE.get(fn_name)
-                if guidance:
-                    messages.append({"role": "system", "content": f"[场景规则 · {fn_name}] {guidance}"})
             if card is not None:
                 card.set_status("正在整理回复…")
         else:
