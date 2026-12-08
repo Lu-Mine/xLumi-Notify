@@ -212,6 +212,16 @@ class TestCardTypeStyles(unittest.TestCase):
         escalated = _card(_event("app.notice", severity="error", meta={"kind": "crash"}))
         self.assertEqual(escalated["header_color"], "red")
 
+    def test_expand_button_only_when_a_field_is_truncated(self) -> None:
+        short = _card(_event("task.finished", summary="同步 3 份试卷，全部通过",
+                             meta={"project_id": "etscaper", "task_id": "sync-1"}))
+        self.assertEqual(short["expand_btn_text"], "")
+
+        long_summary = "同步完成：" + "很长的内容" * 60
+        long_card = _card(_event("task.finished", summary=long_summary,
+                                 meta={"project_id": "etscaper", "task_id": "sync-2"}))
+        self.assertEqual(long_card["expand_btn_text"], "展开全文")
+
     def test_longest_prefix_wins_over_family_prefix(self) -> None:
         # Registered exact keys plus family fallbacks must resolve by longest prefix.
         self.assertEqual(resolve_type_style("service.cert_expiring")[0], "service.cert_expiring")

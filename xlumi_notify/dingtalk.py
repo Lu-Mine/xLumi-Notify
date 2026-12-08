@@ -1009,6 +1009,27 @@ def _lucide_btn(icon_key: str, *, primary: bool, base_url: str = DEFAULT_ICON_BA
     )
 
 
+# Card-face truncation limits. A field longer than its limit is "expandable":
+# expansion pushes the full value back into that same field, in place.
+HEADLINE_LIMIT = 240
+GRID_VALUE_LIMIT = 80
+DETAIL_VALUE_LIMIT = 160
+
+
+def _card_has_more(
+    headline: str,
+    grid_items: list[tuple[str, str, str]],
+    detail_value: str,
+) -> bool:
+    """True when any card field is truncated and worth an in-place expand."""
+    if len(headline) > HEADLINE_LIMIT:
+        return True
+    for _icon, _key, value in grid_items[:4]:
+        if len(value) > GRID_VALUE_LIMIT:
+            return True
+    return len(detail_value) > DETAIL_VALUE_LIMIT
+
+
 def render_card_params(
     event: NormalizedEvent,
     *,
@@ -1067,6 +1088,8 @@ def render_card_params(
         header_color, HEADER_COLOR_TOKENS["blue"]
     )
 
+    has_more = _card_has_more(headline, grid_items, detail_item[2])
+
     card_param_map: dict[str, str] = {
         "header_title": header_title[:80],
         "header_color": header_color,
@@ -1074,27 +1097,27 @@ def render_card_params(
         "header_text_color": header_text_color,
         "type_icon_light": type_l,
         "type_icon_dark": type_d,
-        "headline": headline[:240],
+        "headline": headline[:HEADLINE_LIMIT],
         "i1_l": i1_l,
         "i1_d": i1_d,
         "k1": grid_items[0][1],
-        "v1": grid_items[0][2][:80],
+        "v1": grid_items[0][2][:GRID_VALUE_LIMIT],
         "i2_l": i2_l,
         "i2_d": i2_d,
         "k2": grid_items[1][1],
-        "v2": grid_items[1][2][:80],
+        "v2": grid_items[1][2][:GRID_VALUE_LIMIT],
         "i3_l": i3_l,
         "i3_d": i3_d,
         "k3": grid_items[2][1],
-        "v3": grid_items[2][2][:80],
+        "v3": grid_items[2][2][:GRID_VALUE_LIMIT],
         "i4_l": i4_l,
         "i4_d": i4_d,
         "k4": grid_items[3][1],
-        "v4": grid_items[3][2][:80],
+        "v4": grid_items[3][2][:GRID_VALUE_LIMIT],
         "i5_l": i5_l,
         "i5_d": i5_d,
         "k5": detail_item[1],
-        "v5": detail_item[2][:160],
+        "v5": detail_item[2][:DETAIL_VALUE_LIMIT],
         "source_label": source_label[:40],
         "time_label": time_label,
         "btn1_text": btn1_text[:4],
@@ -1109,7 +1132,7 @@ def render_card_params(
         "btn2_i_d": btn2_d,
         "detail_expanded": "false",
         "detail_body": "",
-        "expand_btn_text": "展开全文",
+        "expand_btn_text": "展开全文" if has_more else "",
     }
     return {
         "summary": summary_title[:120],

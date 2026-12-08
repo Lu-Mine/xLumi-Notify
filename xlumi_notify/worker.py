@@ -341,8 +341,12 @@ class NotifyEngine:
         base_card_params: dict[str, Any] | None = None
         if delivery_id is not None:
             delivery_payload = self.store.get_delivery_payload_by_id(delivery_id)
-            if isinstance(delivery_payload, dict) and isinstance(delivery_payload.get("cardParamMap"), dict):
-                base_card_params = delivery_payload["cardParamMap"]
+            if isinstance(delivery_payload, dict):
+                card_block = delivery_payload.get("card")
+                if isinstance(card_block, dict) and isinstance(card_block.get("cardParamMap"), dict):
+                    base_card_params = card_block["cardParamMap"]
+                elif isinstance(delivery_payload.get("cardParamMap"), dict):
+                    base_card_params = delivery_payload["cardParamMap"]
 
         return (
             200,

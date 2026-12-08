@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 
 from xlumi_notify.card_callback import (
+    build_card_callback_response,
     build_full_card_fields,
     compute_card_callback_signature,
     parse_out_track_id,
@@ -90,7 +91,7 @@ class TestCardCallback(unittest.TestCase):
                 "event_id": "review-42",
                 "event_type": "review.pending",
                 "title": "新投稿待审核",
-                "summary": "Polumix 收到 3 条待审题目",
+                "summary": "Polumix 收到 3 条待审题目：" + "待审内容很长" * 60,
                 "meta": {"queue": "math", "count": 3},
             },
             headers={"Authorization": "Bearer tok-apps"},
@@ -123,7 +124,8 @@ class TestCardCallback(unittest.TestCase):
         self.assertEqual(pm1["detail_expanded"], "false")
         self.assertEqual(pm1["detail_body"], "")
         self.assertEqual(pm1["expand_btn_text"], "收起全文")
-        self.assertEqual(pm1["headline"], "Polumix 收到 3 条待审题目")
+        self.assertTrue(pm1["headline"].startswith("Polumix 收到 3 条待审题目"))
+        self.assertIn("待审内容很长", pm1["headline"])
         self.assertEqual(pm1["k1"], "状态")
         self.assertEqual(pm1["v1"], "待审")
         self.assertEqual(pm1["k4"], "数量")
@@ -176,6 +178,16 @@ class TestExpandedOverwritesFieldsInPlace(unittest.TestCase):
 
     def test_missing_event_returns_no_overrides(self) -> None:
         self.assertEqual(build_full_card_fields(None), {})
+
+    def test_collapse_restores_no_expand_button_when_card_has_nothing_to_expand(self) -> None:
+        base = {"headline": "短摘要", "expand_btn_text": ""}
+        resp = build_card_callback_response(
+            card_template_id="tpl", out_track_id="xlumi-notify-d1-e1-u0",
+            expanded=False, base_card_params=base,
+        )
+        pm = resp["cardData"]["cardParamMap"]
+        self.assertEqual(pm["expand_btn_text"], "")
+        self.assertEqual(pm["detail_body"], "")
 
 
 if __name__ == "__main__":

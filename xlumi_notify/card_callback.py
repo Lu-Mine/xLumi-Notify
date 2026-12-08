@@ -131,7 +131,15 @@ def build_card_callback_response(
     # in place via the headline/v fields above.
     merged["detail_expanded"] = "false"
     merged["detail_body"] = ""
-    merged["expand_btn_text"] = "收起全文" if expanded else "展开全文"
+    if expanded:
+        merged["expand_btn_text"] = "收起全文"
+    else:
+        # Restore the face's own button state: cards with no truncated field
+        # never show an expand button in the first place.
+        base_text = ""
+        if isinstance(base_card_params, dict):
+            base_text = str(base_card_params.get("expand_btn_text") or "")
+        merged["expand_btn_text"] = base_text
 
     is_full_payload = isinstance(base_card_params, dict) and bool(base_card_params)
     update_opts = {
