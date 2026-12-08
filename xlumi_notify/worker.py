@@ -12,7 +12,7 @@ from .bot_chat import BotChatHandler, DingTalkCloudClient
 from .bot_stream import DingTalkStreamRunner
 from .card_callback import (
     build_card_callback_response,
-    build_expanded_detail_text,
+    build_full_card_fields,
     parse_out_track_id,
     verify_card_callback_signature,
 )
@@ -330,10 +330,10 @@ class NotifyEngine:
             event_id=event_id,
             now=self.clock.now(),
         )
-        detail_body = ""
+        full_fields: dict[str, str] | None = None
         if expanded:
             event_row = self.store.get_event_by_id(event_id) if event_id is not None else None
-            detail_body = build_expanded_detail_text(
+            full_fields = build_full_card_fields(
                 event_row,
                 tz_offset_hours=self.config.display_tz_offset_hours,
             )
@@ -350,7 +350,7 @@ class NotifyEngine:
                 card_template_id=self.config.dingtalk.card_template_id or "",
                 out_track_id=out_track_id,
                 expanded=expanded,
-                detail_body=detail_body,
+                full_fields=full_fields,
                 base_card_params=base_card_params,
             ),
         )

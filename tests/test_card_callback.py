@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 
 from xlumi_notify.card_callback import (
-    build_expanded_detail_text,
+    build_full_card_fields,
     compute_card_callback_signature,
     parse_out_track_id,
     verify_card_callback_signature,
@@ -113,32 +113,34 @@ class TestCardCallback(unittest.TestCase):
             "content": json.dumps({"cardPrivateData": {"actionIds": ["toggle_detail"]}}),
         }
 
-        # First click -> expands with full detail
+        # First click -> the SAME card fields are overwritten with full text,
+        # no separate grey detail block is opened.
         code1, resp1 = self._post("/card/callback", cb_body, headers=cb_headers)
         self.assertEqual(code1, 200)
         self.assertEqual(resp1["cardTemplateId"], "tpl-test.schema")
         self.assertEqual(resp1["outTrackId"], out_track)
         pm1 = resp1["cardData"]["cardParamMap"]
-        self.assertEqual(pm1["detail_expanded"], "true")
-        self.assertEqual(pm1["expand_btn_text"], "收起详情")
-        self.assertIn("详情：Polumix 收到 3 条待审题目", pm1["detail_body"])
-        self.assertIn("状态：待审", pm1["detail_body"])
-        self.assertIn("数量：3 条", pm1["detail_body"])
-        # 展开只显示卡片自身字段的全文，绝不罗列 meta 原始键
-        self.assertNotIn("queue", pm1["detail_body"])
-        self.assertNotIn("事件键", pm1["detail_body"])
+        self.assertEqual(pm1["detail_expanded"], "false")
+        self.assertEqual(pm1["detail_body"], "")
+        self.assertEqual(pm1["expand_btn_text"], "收起全文")
+        self.assertEqual(pm1["headline"], "Polumix 收到 3 条待审题目")
+        self.assertEqual(pm1["k1"], "状态")
+        self.assertEqual(pm1["v1"], "待审")
+        self.assertEqual(pm1["k4"], "数量")
+        self.assertEqual(pm1["v4"], "3 条")
+        self.assertNotIn("queue", json.dumps(pm1, ensure_ascii=False))
 
-        # Second click -> collapses cleanly
+        # Second click -> collapses back to the truncated base card
         code2, resp2 = self._post("/card/callback", cb_body, headers=cb_headers)
         self.assertEqual(code2, 200)
         pm2 = resp2["cardData"]["cardParamMap"]
         self.assertEqual(pm2["detail_expanded"], "false")
-        self.assertEqual(pm2["expand_btn_text"], "展开详情")
+        self.assertEqual(pm2["expand_btn_text"], "展开全文")
         self.assertEqual(pm2["detail_body"], "")
 
 
-class TestExpandedDetailShowsFullText(unittest.TestCase):
-    """展开的契约：把卡片正面被省略号截断的字段还原成全文，且不暴露原始 meta 键。"""
+class TestExpandedOverwritesFieldsInPlace(unittest.TestCase):
+    """展开的契约：把被截断的字段就地还原成全文，不弹第二个灰色详情块。"""
 
     def test_truncated_headline_and_grid_values_are_shown_in_full(self) -> None:
         long_summary = "同步 " + "甲" * 300 + "，OCR 校验全部通过"
@@ -160,20 +162,20 @@ class TestExpandedDetailShowsFullText(unittest.TestCase):
             ),
             "monitor_id": None,
         }
-        body = build_expanded_detail_text(row)
-        # 正面 headline 只留 240 字、grid value 只留 80 字；展开必须给出完整值
-        self.assertIn("甲" * 300, body)
-        self.assertIn(long_target, body)
-        self.assertIn(long_snapshot, body)
-        # 标签是卡片自身的中文标签，不是 meta 原始键名
-        self.assertIn(f"详情：", body)
-        self.assertIn("快照：", body)
-        self.assertIn("目标：", body)
-        self.assertNotIn("snapshot_id", body)
-        self.assertNotIn("事件键", body)
+        fields = build_full_card_fields(row)
+        # 正面 headline 只留 240 字、grid value 只留 80 字；展开必须把完整值
+        # 放回同名字段，卡片就地变长，不产生第二个灰块。
+        self.assertEqual(fields["headline"], long_summary)
+        self.assertEqual(fields["v2"], long_snapshot)
+        self.assertEqual(fields["k2"], "快照")
+        self.assertEqual(fields["v4"], long_target)
+        self.assertEqual(fields["k4"], "目标")
+        self.assertNotIn("snapshot_id", json.dumps(fields, ensure_ascii=False))
+        self.assertNotIn("事件键", json.dumps(fields, ensure_ascii=False))
+        self.assertNotIn("detail_body", fields)
 
-    def test_missing_event_returns_friendly_message(self) -> None:
-        self.assertIn("未找到", build_expanded_detail_text(None))
+    def test_missing_event_returns_no_overrides(self) -> None:
+        self.assertEqual(build_full_card_fields(None), {})
 
 
 if __name__ == "__main__":

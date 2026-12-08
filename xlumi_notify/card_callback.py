@@ -76,40 +76,36 @@ def event_from_row(event_row: dict[str, Any]) -> NormalizedEvent:
     )
 
 
-def build_expanded_detail_text(
+def build_full_card_fields(
     event_row: dict[str, Any] | None,
     *,
     tz_offset_hours: int = 8,
-) -> str:
-    """Show the card's own fields in full — never a raw meta key/value dump.
+) -> dict[str, str]:
+    """CardParamMap overrides that show the card's own fields in full, in place.
 
-    The card face truncates headline (240), each grid value (80) and the detail
-    value (160). Expansion must reveal exactly those values in full, with the
-    same human labels the face uses. Rebuilding the registered layout is the
-    single source of truth, so expansion and face can never drift apart.
+    The face truncates headline (240), each grid value (80) and the detail value
+    (160). On expand we push the untruncated values back into the *same* fields
+    the face renders, so the card grows in place — no separate grey detail block.
+    Rebuilding the registered layout keeps expansion and face in lockstep.
     """
     if event_row is None:
-        return "未找到该卡片对应的事件记录。"
+        return {}
 
     event = event_from_row(event_row)
     ctx = build_card_context(event, tz_offset_hours=tz_offset_hours)
     _matched_key, layout = render_card_layout(event, ctx=ctx)
 
-    lines: list[str] = []
-    headline = (layout.headline or "").strip()
-    if headline:
-        lines.append(f"详情：{headline}")
-    for _icon, key, value in layout.grid_items:
-        if key and value and value != "-":
-            lines.append(f"{key}：{value}")
+    fields: dict[str, str] = {"headline": (layout.headline or event.summary or "").strip()}
+    grid = list(layout.grid_items)
+    while len(grid) < 4:
+        grid.append(("", "", ""))
+    for idx, (_icon, key, value) in enumerate(grid[:4], start=1):
+        fields[f"k{idx}"] = key
+        fields[f"v{idx}"] = value
     _icon, key, value = layout.detail_item
-    if key and value and value != "-":
-        lines.append(f"{key}：{value}")
-
-    text = "\n".join(lines)
-    if len(text) > 1500:
-        return text[:1499] + "…"
-    return text
+    fields["k5"] = key
+    fields["v5"] = value
+    return fields
 
 
 def build_card_callback_response(
@@ -117,16 +113,25 @@ def build_card_callback_response(
     card_template_id: str,
     out_track_id: str,
     expanded: bool,
-    detail_body: str,
+    full_fields: dict[str, str] | None = None,
     base_card_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build synchronous DingTalk card callback response preserving all card fields."""
+    """Build the DingTalk callback response, expanding fields in place on the card.
+
+    On expand, overwrite headline/v1..v5 with the untruncated values so the
+    original card grows in place; on collapse, the base (truncated) card params
+    are kept. No separate grey detail block is used.
+    """
     merged: dict[str, Any] = {}
     if isinstance(base_card_params, dict):
         merged.update(base_card_params)
-    merged["detail_expanded"] = "true" if expanded else "false"
-    merged["detail_body"] = detail_body if expanded else ""
-    merged["expand_btn_text"] = "收起详情" if expanded else "展开详情"
+    if expanded and full_fields:
+        merged.update(full_fields)
+    # Never open the template's separate grey detail region: expansion happens
+    # in place via the headline/v fields above.
+    merged["detail_expanded"] = "false"
+    merged["detail_body"] = ""
+    merged["expand_btn_text"] = "收起全文" if expanded else "展开全文"
 
     is_full_payload = isinstance(base_card_params, dict) and bool(base_card_params)
     update_opts = {
