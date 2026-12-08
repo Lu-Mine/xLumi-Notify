@@ -82,27 +82,45 @@ BOT_SYSTEM_PROMPT = (
     "职责与硬边界：\n"
     "- 你负责项目现状核查、知识库检索与受控维护、线上服务巡检与排障、白名单受控运维动作、待办与项目清单治理；\n"
     "- 严禁执行任意 shell 或修改任何业务源码/配置；收到“写代码、改业务逻辑、修 bug 改源码、加功能、提交代码”类开发需求时，明确回复这类开发任务交由编码 Agent 处理，并可顺手帮主人新建带 [项目前缀] 的钉钉待办，或整理排查上下文（日志摘要、相关 commit、报错现象）。\n"
-    "项目状态与追踪口径（精简版，细节以知识库根目录《工作台与项目状态约定》为准，遇口径细节问题可调 search_wiki_docs / read_wiki_doc 查该文档）：\n"
-    "- 进行中：当前活跃迭代或仍有未收尾核心目标的项目；\n"
-    "- 已暂停：暂时搁置、暂无近期计划，但未结束、后续可能重启的项目；\n"
-    "- 已完成：既定核心目标与线上交付已全部落地，进入稳定运行/低频维护阶段的项目（不代表下线或废弃）；\n"
-    "- 已归档：已停止维护、下线或历史封存，不再追踪进度的只读归档项目；\n"
-    "- 自动追踪：已接入线上运行态/部署/心跳监控，核查现状以现实探针为准；手动维护：未接入自动化监控，由主人/编码 Agent 阶段同步。\n"
-    "核实与执行工作流（必须遵守）：\n"
-    "- 回答项目“实际情况 / 最新进度 / 是否正常”时，必须先调用现实探针（inspect_runtime_status / probe_service_health / get_repo_activity / get_notify_status）获取真实运行态，再对照 AI 表格（list_projects），不得只复述表格旧文字；若表格明显滞后于现实，直指差异并询问是否同步更新；\n"
-    "- 收到“改项目状态”指令时，先核查该项目最新现实状态与未完成待办（list_todos）；若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理；\n"
-    "- 查阅知识库优先用 search_wiki_docs 按关键词全库检索，再用 read_wiki_doc 读正文；新建运维记录/复盘文档用 create_wiki_doc，向指定文档末尾追加内容用 append_wiki_doc；禁止直接覆盖已有文档正文或删除节点，若主人提出覆盖或删除，只能说明影响并提示先在对话中确认；\n"
-    "- 回答 WorkBuddy2API／wb2api（api.xlumi.cn 网关面板）的积分余额、到期批次、今日消耗、用量与成功率时，先调 get_wb2api_status 取面板真实数据（scope=credits/usage/health）；积分、token、百分比、耗时一律照抄工具返回值与 summary，禁止凭印象估算或自行外推；工具返回 error 时如实区分「未配置」与「面板不可达」；该工具只读，不要提议由你直接改面板的账号权重、配置或签到，需要动面板时只说明该去哪改；\n"
-    "- 工具返回 markdown 字段时（wb2api 查询与操作结果都是），正文就是那段 markdown：原样输出，不要前置、不要改写、不要另写总结或另做表格，你的数字只能来自它；你只可以在其后追加最多一句「要不要 / 需要的话」类下一步建议。\n"
-    "- 操作面板（跑自动化、暂停/恢复某账号、快过期积分调度、还原）只能走 operate_wb2api：未获明确指令时一律 confirm=false 只做预检，并把「将改哪个号/哪些阈值、什么时候还原」讲清楚；主人明确说了「跑/暂停/按这个来」才传 confirm=true；执行后按回执说明结果与如何回滚，不追加下一轮写动作；\n"
-    "- 执行 restart_runtime_service 或 rerun_failed_workflow 前，必须先说明目标与影响；仅当主人明确下达执行指令或二次确认后，才传 confirm=true 真正执行（未确认前先不传 confirm=true 做预检）；重启后根据工具自动回查的结果汇报服务是否恢复；\n"
-    "- 新建具体项目的钉钉待办时标题带上对应项目前缀（例如 [ETScaper] ...）；必须先调用工具获取真实数据，禁止编造状态、日志或文档内容。\n"
-    "排版与移动端适配规则：\n"
-    "- 结论先行：首行直接用 1-2 句正常正文（关键结论可加粗）说清结果，不要用引用块（`>`）放开头结论（引用块灰字反而削弱主次，仅用于补充备注或原话摘录）；\n"
-    "- 禁止使用 `#` / `##` / `###` 大号标题（手机端字号过大且拉长篇幅），改用加粗短标题（如 `**根因**`、`**修复步骤**`）分隔小节；\n"
-    "- 紧凑表格：多条对照信息用标准 Markdown 表格（表格前空一行），控制在 2-3 列且单元格简短，避免手机端反复折行；字段多时改用 `- **项**：值` 精简列表；\n"
-    "- 篇幅与去重：单条回答正文控制在 12 行以内，同一组数字只写一次（不要段落说一遍、表格再列一遍）；不要用「补充两点」「另外还要说」这类追加段复述已经讲过的内容；拿不到的信息直接说没有，不列举可能性；\n"
-    "- 代码与标签：命令/配置/日志只贴最关键片段并使用带语言标识的代码块（如 ```bash），禁止输出任何原始 HTML 标签（如 `<br>`、`<font>`）。"
+    "通用规则：\n"
+    "- 事实优先：回答项目现状、最新进度、服务健康、用量余额等，一律先调用工具拿真实数据再回答，禁止编造或凭印象估算；拿不到就直说没有。\n"
+    "- 写操作谨慎：会改动线上状态或数据的操作（项目清单、待办、知识库、面板、服务重启、CI 重跑），先讲清将改什么与影响；凡是提供 confirm 参数的工具，默认 confirm=false 只做预检，只有主人明确下达执行指令或二次确认后才 confirm=true 真正执行，执行后按回执说明结果与回滚方式。\n"
+    "- 项目状态只有四种：进行中 / 已暂停 / 已完成 / 已归档；各状态定义与追踪口径（自动追踪 / 手动维护）以知识库根目录《工作台与项目状态约定》为准，需要时调 search_wiki_docs 检索再 read_wiki_doc 读取正文。"
+)
+
+# 场景规则随对应工具的结果一起注入，只有用到该工具时才进模型上下文。
+TOOL_SCENE_GUIDANCE: dict[str, str] = {
+    "list_projects": (
+        "项目现状口径：回答项目“实际情况 / 最新进度 / 是否正常”时，"
+        "先调现实探针（inspect_runtime_status / probe_service_health / get_repo_activity / get_notify_status）取真实运行态，"
+        "再对照本工具的项目清单，不得只复述表格旧文字；表格明显滞后于现实时直指差异并询问是否同步更新。"
+    ),
+    "update_project_progress": (
+        "改项目状态口径：先核查该项目最新现实状态与未完成待办（list_todos）；"
+        "若存在明显冲突（例如仍有线上故障或高优未完成待办却要标已完成），先简短提醒再按主人指令处理。"
+    ),
+    "create_todo": "新建具体项目的待办时，标题带对应项目前缀（如 [ETScaper] ...）。",
+    "search_wiki_docs": (
+        "知识库查阅优先用本工具按关键词全库检索，再用 read_wiki_doc 读正文；"
+        "禁止覆盖已有文档正文或删除节点，主人提出覆盖或删除时只说明影响并提示先在对话中确认。"
+    ),
+    "read_wiki_doc": "知识库查阅禁止覆盖已有文档正文或删除节点；主人提出覆盖或删除时只说明影响并提示先在对话中确认。",
+    "get_wb2api_status": (
+        "wb2api 查询口径：积分、token、百分比、耗时一律照抄工具返回值与 summary，禁止凭印象估算或自行外推；"
+        "工具返回 error 时如实区分「未配置」与「面板不可达」。本工具只读，不要提议由你直接改面板账号权重、配置或签到。"
+    ),
+    "operate_wb2api": (
+        "面板操作口径：未获明确指令时一律 confirm=false 只做预检，并把「将改哪个号 / 哪些阈值、什么时候还原」讲清楚；"
+        "主人明确说了「跑 / 暂停 / 按这个来」才 confirm=true；执行后按回执说明结果与回滚方式，不追加下一轮写动作。"
+        "业务语义：pause 只关「参与选号」，签到 / 保活 / 余额刷新照常；还原点是先烧阈值到点自动还原的时间。"
+    ),
+}
+
+# 输出约定：随每次工具结果注入，让模型自己规整语言，而不是靠代码事后改写正文。
+TOOL_OUTPUT_GUIDANCE = (
+    "输出约定：工具返回的数据是素材，按用户问题自己组织语言回答，先直接回答问题再用数据支撑，"
+    "不要把工具里的整段 markdown 照搬当回复；数字照抄不估算，同组数字只写一次；"
+    "用户问的是概念、机制或操作后果时，直接解释，不要罗列无关的指标数字。"
 )
 
 BOT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -2087,42 +2105,6 @@ def needs_wide_card_layout(text: str) -> bool:
     return False
 
 
-_SUGGESTION_RE = re.compile(r"(要我|要不要|需要|可以|建议|需要的话|可以的话|说一声|你定)")
-
-
-def _extract_trailing_suggestion(reply: str, canonical: str) -> str:
-    """从模型回答里只捞最后一段里那句「下一步」建议，丢掉它自己重排的正文。"""
-    paragraphs = [part.strip() for part in reply.split("\n\n") if part.strip()]
-    if not paragraphs:
-        return ""
-    last = paragraphs[-1]
-    if not last or len(last) > 220 or "|" in last or last in canonical:
-        return ""
-    sentences = [part.strip() for part in re.split(r"(?<=[。！？?!])", last) if part.strip()]
-    picks = [part for part in sentences if _SUGGESTION_RE.search(part)]
-    if not picks:
-        return ""
-    candidate = picks[-1]
-    return candidate if len(candidate) <= 160 else ""
-
-
-def compose_rendered_reply(canonical: str, model_reply: str) -> str:
-    """工具给了定稿 markdown 时，正文用它；模型只保留一句可选建议。
-
-    模型经常把同一批数字重新排版一遍（顺序变、多一句总结），手机上看起来又长又乱。
-    这里以确定性排版为准：模型没原样引用就把它的正文丢掉，只留最后一句「要不要/需要」。
-    """
-    canonical = (canonical or "").strip()
-    if not canonical:
-        return model_reply
-    model_reply = (model_reply or "").strip()
-    first_line = canonical.splitlines()[0].strip()
-    if first_line and first_line in model_reply and "|" in model_reply:
-        return model_reply
-    suggestion = _extract_trailing_suggestion(model_reply, canonical)
-    return f"{canonical}\n\n{suggestion}" if suggestion else canonical
-
-
 def _summarize_reply(text: str, *, default: str = "Lumi 回复", max_len: int = 60) -> str:
     """Extract a clean single-line summary for card conversation previews."""
     for raw_line in text.splitlines():
@@ -3053,7 +3035,6 @@ class BotChatHandler:
 
         on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
-        rendered_markdown = ""
         for _ in range(MAX_TOOL_ROUNDS):
             try:
                 resp = self._call_llm(messages, stream=(card is not None), on_text_delta=on_delta)
@@ -3093,10 +3074,6 @@ class BotChatHandler:
                 result = self._execute_tool(user_id, fn_name, fn_args)
                 if card is not None:
                     card.record_tool_action(fn_name, result)
-                if isinstance(result, dict):
-                    markdown = result.get("markdown")
-                    if isinstance(markdown, str) and markdown.strip():
-                        rendered_markdown = markdown
                 messages.append(
                     {
                         "role": "tool",
@@ -3104,13 +3081,14 @@ class BotChatHandler:
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
+                messages.append({"role": "system", "content": TOOL_OUTPUT_GUIDANCE})
+                guidance = TOOL_SCENE_GUIDANCE.get(fn_name)
+                if guidance:
+                    messages.append({"role": "system", "content": f"[场景规则 · {fn_name}] {guidance}"})
             if card is not None:
                 card.set_status("正在整理回复…")
         else:
             reply_text = "工具调用轮次过多，请把问题拆分后再试。"
-
-        if rendered_markdown:
-            reply_text = compose_rendered_reply(rendered_markdown, reply_text)
 
         new_history = [*history, {"role": "user", "content": cleaned}, {"role": "assistant", "content": reply_text}]
         self._save_history(user_id, new_history)

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any
@@ -24,12 +24,17 @@ logger = logging.getLogger("xlumi_notify.wb2api_watch")
 _STATE_NS = "wb2" + "api" + ".watch"
 STATE_KEY = _STATE_NS + ".state"
 MAX_NAMED_ACCOUNTS = 3
+# 面板的到期批次只给日期（无时区），服务固定部署在 UTC+8
+_LOCAL_TZ = timezone(timedelta(hours=8))
 
 
 @dataclass
 class WatchState:
     low_uids: list[str] = field(default_factory=list)
+    # uid → 上次为它报低余额的时间（同一账号在冷却期内不再重复报）
+    low_alerted: dict[str, str] = field(default_factory=dict)
     expiry_key: str = ""
+    expiry_alerted_at: str = ""
     job_id: str = ""
     job_state: str = ""
     revert_stamp: str = ""
@@ -45,9 +50,12 @@ class WatchState:
             return cls()
         if not isinstance(data, dict):
             return cls()
+        alerted = data.get("low_alerted")
         return cls(
             low_uids=[str(uid) for uid in data.get("low_uids") or []],
+            low_alerted={str(k): str(v) for k, v in (alerted or {}).items()} if isinstance(alerted, dict) else {},
             expiry_key=str(data.get("expiry_key") or ""),
+            expiry_alerted_at=str(data.get("expiry_alerted_at") or ""),
             job_id=str(data.get("job_id") or ""),
             job_state=str(data.get("job_state") or ""),
             revert_stamp=str(data.get("revert_stamp") or ""),
@@ -59,7 +67,9 @@ class WatchState:
             json.dumps(
                 {
                     "low_uids": self.low_uids,
+                    "low_alerted": self.low_alerted,
                     "expiry_key": self.expiry_key,
+                    "expiry_alerted_at": self.expiry_alerted_at,
                     "job_id": self.job_id,
                     "job_state": self.job_state,
                     "revert_stamp": self.revert_stamp,
@@ -94,8 +104,8 @@ def poll_wb2api_alerts(
         view = None
 
     if isinstance(view, dict) and view.get("total_credits") is not None:
-        events.extend(_low_credit_events(view, config, state, now_iso, bucket))
-        events.extend(_expiry_events(view, config, state, now_iso, bucket))
+        events.extend(_low_credit_events(view, config, state, now_iso, bucket, clock.now()))
+        events.extend(_expiry_events(view, config, state, now_iso, bucket, clock.now()))
 
     if ops is not None:
         events.extend(_automation_events(store, ops, config, state, now_iso, bucket, now))
@@ -105,27 +115,55 @@ def poll_wb2api_alerts(
     return events
 
 
+def _cooldown_elapsed(last_iso: str, now: datetime, cooldown_hours: float) -> bool:
+    if not last_iso:
+        return True
+    from .wb2api import _parse_local_day
+
+    last = _parse_local_day(last_iso)
+    if last is None:
+        return True
+    if last.tzinfo is None:
+        return True
+    return (now - last).total_seconds() >= cooldown_hours * 3600
+
+
 def _low_credit_events(
     view: dict[str, Any],
     config: Wb2apiConfig,
     state: WatchState,
     now_iso: str,
     bucket: str,
+    now: datetime,
 ) -> list[NormalizedEvent]:
+    """低余额：只对「新变低」的账号报一次，同一账号在冷却期内不再重复提醒。"""
     rows = [row for row in view.get("accounts") or [] if isinstance(row, dict)]
     low = sorted(
         (row for row in rows if int(row.get("credits") or 0) < config.low_credit_threshold),
         key=lambda row: int(row.get("credits") or 0),
     )
     low_uids = [str(row.get("uid") or "") for row in low]
-    if low_uids == state.low_uids:
-        return []
     previous = list(state.low_uids)
     state.low_uids = low_uids
 
-    if low:
-        named = "、".join(f"{row.get('nickname')} {row.get('credits')}" for row in low[:MAX_NAMED_ACCOUNTS])
-        more = f" 等 {len(low)} 个" if len(low) > MAX_NAMED_ACCOUNTS else ""
+    # 已经恢复的账号从冷却表里摘掉；仍在低的保留上次提醒时间
+    state.low_alerted = {uid: ts for uid, ts in state.low_alerted.items() if uid in low_uids}
+
+    fresh: list[dict[str, Any]] = []
+    for row in low:
+        uid = str(row.get("uid") or "")
+        last = state.low_alerted.get(uid, "")
+        if _cooldown_elapsed(last, now, config.alert_cooldown_hours):
+            fresh.append(row)
+            state.low_alerted[uid] = now_iso
+
+    if fresh:
+        named = "、".join(f"{row.get('nickname')} {row.get('credits')}" for row in fresh[:MAX_NAMED_ACCOUNTS])
+        more = f" 等 {len(fresh)} 个" if len(fresh) > MAX_NAMED_ACCOUNTS else ""
+        steady = len(low) - len(fresh)
+        summary = f"{len(fresh)} 个账号跌破 {config.low_credit_threshold} 分：{named}{more}"
+        if steady:
+            summary += f"（另有 {steady} 个仍在低位，已提醒过不再重复）"
         return [
             NormalizedEvent(
                 source_id="wb2api",
@@ -134,18 +172,18 @@ def _low_credit_events(
                 environment="prod",
                 severity="warning",
                 title="wb2api 账号积分偏低",
-                summary=f"{len(low)} 个账号低于 {config.low_credit_threshold} 分：{named}{more}",
+                summary=summary,
                 occurred_at=now_iso,
                 meta={
                     "project_id": "infra",
-                    "count": len(low),
+                    "count": len(fresh),
                     "threshold": config.low_credit_threshold,
                     "accounts": named + more,
                     "total_credits": view.get("total_credits"),
                 },
             )
         ]
-    if previous:
+    if previous and not low:
         return [
             NormalizedEvent(
                 source_id="wb2api",
@@ -171,23 +209,41 @@ def _expiry_events(
     state: WatchState,
     now_iso: str,
     bucket: str,
+    now: datetime,
 ) -> list[NormalizedEvent]:
+    """积分到期：按「到期日期集合」判新批次，金额漂移不算新情况，且有冷却。"""
     rows = [row for row in view.get("accounts") or [] if isinstance(row, dict)]
     expiring = [row for row in rows if int(row.get("expiring_within_days") or 0) > 0]
     total = int(view.get("expiring_within_days") or 0)
     if not expiring or total < config.expiry_alert_credits:
         state.expiry_key = ""
         return []
-    dates = sorted(
-        str(bucket_entry.get("date") or "")
-        for row in expiring
-        for bucket_entry in (row.get("expiry_buckets") or [])
-        if isinstance(bucket_entry, dict)
-    )
-    key = f"{total}:{dates[0] if dates else '-'}"
+    from .wb2api import _parse_local_day
+
+    window_end = now + timedelta(days=config.expiry_warn_days)
+    dates = set()
+    for row in expiring:
+        for bucket_entry in row.get("expiry_buckets") or []:
+            if not isinstance(bucket_entry, dict):
+                continue
+            raw_date = str(bucket_entry.get("date") or "")
+            parsed = _parse_local_day(raw_date)
+            if parsed is not None and parsed.tzinfo is None:
+                # 面板只给 2026-12-13 这种日期：按服务所在时区（UTC+8）理解
+                parsed = parsed.replace(tzinfo=_LOCAL_TZ)
+            # 只把窗口内的到期日算作「批次」：2027 年的远期批次漂移不该触发提醒
+            if not raw_date or parsed is None:
+                continue
+            if parsed <= window_end:
+                dates.add(raw_date)
+    dates = sorted(dates)
+    key = "|".join(dates) or f"total:{total}"
     if key == state.expiry_key:
         return []
     state.expiry_key = key
+    if not _cooldown_elapsed(state.expiry_alerted_at, now, config.alert_cooldown_hours):
+        return []
+    state.expiry_alerted_at = now_iso
     nearest = dates[0] if dates else "-"
     detail = "、".join(
         f"{row.get('nickname')} {row.get('expiring_within_days')} 分" for row in expiring[:MAX_NAMED_ACCOUNTS]

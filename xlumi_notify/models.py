@@ -153,6 +153,8 @@ class Wb2apiConfig:
     # 主动告警：低余额/快过期/自动化部分失败/还原失败的轮询间隔与到期告警门槛。
     watch_seconds: float = 1800.0
     expiry_alert_credits: int = 100
+    # 同一个账号/同一批到期的重复提醒冷却：默认一天内只提醒一次。
+    alert_cooldown_hours: float = 24.0
 
     @property
     def enabled(self) -> bool:

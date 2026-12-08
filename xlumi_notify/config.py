@@ -560,6 +560,11 @@ def load_config(
     )
     if wb2api_expiry_alert < 0:
         raise ConfigError(f"Invalid wb2api expiry_alert_credits: {wb2api_expiry_alert}")
+    wb2api_alert_cooldown = float(
+        raw_wb2api.get("alert_cooldown_hours") or _env_float("WB2API_ALERT_COOLDOWN_HOURS", 24.0)
+    )
+    if wb2api_alert_cooldown < 0:
+        raise ConfigError(f"Invalid wb2api alert_cooldown_hours: {wb2api_alert_cooldown}")
     wb2api = Wb2apiConfig(
         base_url=wb2api_url,
         api_key=str(raw_wb2api.get("api_key") or _env_str("WB2API_API_KEY")).strip(),
@@ -573,6 +578,7 @@ def load_config(
         ops_tick_seconds=wb2api_ops_tick,
         watch_seconds=wb2api_watch,
         expiry_alert_credits=wb2api_expiry_alert,
+        alert_cooldown_hours=wb2api_alert_cooldown,
     )
 
     return AppConfig(
