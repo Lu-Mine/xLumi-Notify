@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable, Protocol
 import urllib.error
@@ -391,6 +392,21 @@ def _with_suffix(base: str, suffix: str) -> str:
     return f"{base} {suffix}" if suffix else base
 
 
+# Leading clause of a summary: the part that says what actually happened, before
+# any 「：」/「，」 detail. Used to make headers readable at a glance.
+_SUMMARY_LEAD_RE = re.compile(r"^([^，,：:；;。]+)")
+
+
+def _summary_lead(event: NormalizedEvent, fallback: str = "") -> str:
+    """First clause of the summary, capped short enough for a header title."""
+    text = (event.summary or "").strip()
+    match = _SUMMARY_LEAD_RE.match(text)
+    lead = (match.group(1) if match else text).strip()
+    if not lead or lead in ("事件摘要", "通知", "事件", "-"):
+        lead = fallback
+    return (lead or fallback)[:40]
+
+
 def _notice_name(event: NormalizedEvent) -> str:
     """Human name for notice-style headers: prefer the real title, then the project."""
     title = event.title.strip()
@@ -402,7 +418,7 @@ def _notice_name(event: NormalizedEvent) -> str:
 def _standard_buttons(event: NormalizedEvent) -> tuple[tuple[str, str, str, str], ...]:
     buttons: list[tuple[str, str, str, str]] = []
     if event.url:
-        buttons.append(("查看详情", event.url, event.url, "btn-detail"))
+        buttons.append(("打开站点", event.url, event.url, "btn-site"))
     if event.secondary_url:
         buttons.append(("关联入口", event.secondary_url, event.secondary_url, "btn-link"))
     return tuple(buttons)
@@ -602,7 +618,7 @@ def _style_backup(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="green" if is_ok else "red",
         type_icon_key="status-ok" if is_ok else "status-err",
         label=label,
-        header_title=_with_suffix(label, "" if target == "-" else target),
+        header_title=_with_suffix(label, _summary_lead(event, "" if target == "-" else target)),
         headline=_escape_md_inline(event.summary),
         source_label="备份任务",
         grid_items=(
@@ -627,7 +643,7 @@ def _style_heartbeat(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="green" if is_ok else "red",
         type_icon_key="status-ok" if is_ok else "status-err",
         label=label,
-        header_title=_with_suffix(label, "" if host == "-" else host),
+        header_title=_with_suffix(label, _summary_lead(event, "" if host == "-" else host)),
         headline=_escape_md_inline(event.summary),
         source_label="定时探活",
         grid_items=(
@@ -682,7 +698,7 @@ def _style_service(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color=header_color,
         type_icon_key=type_icon_key,
         label=label,
-        header_title=_with_suffix(label, "" if project == "-" else project),
+        header_title=_with_suffix(label, _summary_lead(event, "" if project == "-" else project)),
         headline=_escape_md_inline(event.summary),
         source_label="服务探活",
         grid_items=tuple(grid_items),
@@ -700,7 +716,7 @@ def _style_task(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="green" if is_ok else "red",
         type_icon_key="status-ok" if is_ok else "status-err",
         label=label,
-        header_title=_with_suffix(label, "" if task_id == "-" else task_id),
+        header_title=_with_suffix(label, _summary_lead(event, "" if task_id == "-" else task_id)),
         headline=_escape_md_inline(event.summary),
         source_label="任务",
         grid_items=(
@@ -723,7 +739,7 @@ def _style_review(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="orange",
         type_icon_key="status-warn",
         label="待审",
-        header_title=_with_suffix("待审", "" if project == "-" else project),
+        header_title=_with_suffix("待审", _summary_lead(event, "" if project == "-" else project)),
         headline=_escape_md_inline(event.summary),
         source_label="审核",
         grid_items=(
@@ -781,7 +797,7 @@ def _style_magpie(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="green" if is_recovery else "orange",
         type_icon_key="status-recover" if is_recovery else "status-warn",
         label=label,
-        header_title=_with_suffix(label, "magpie"),
+        header_title=_with_suffix(label, _summary_lead(event, "magpie")),
         headline=_escape_md_inline(event.summary),
         source_label="网关",
         grid_items=(
@@ -821,7 +837,7 @@ def _style_wb2api(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color=color,
         type_icon_key=icon,
         label=label,
-        header_title=_with_suffix(label, "wb2api"),
+        header_title=_with_suffix(label, _summary_lead(event, "wb2api")),
         headline=_escape_md_inline(event.summary),
         source_label="wb2api",
         grid_items=(
@@ -843,7 +859,7 @@ def _style_dsm(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
         header_color="orange",
         type_icon_key="status-warn",
         label="NAS 告警",
-        header_title=_with_suffix("NAS 告警", "" if project == "-" else project),
+        header_title=_with_suffix("NAS 告警", _summary_lead(event, "" if project == "-" else project)),
         headline=_escape_md_inline(event.summary),
         source_label="NAS",
         grid_items=(

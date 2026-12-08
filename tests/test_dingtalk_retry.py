@@ -361,9 +361,9 @@ class TestDingTalkAppOTo(unittest.TestCase):
             self.assertEqual(params["header_bg_color"], "extended_red0_color")
             self.assertEqual(params["header_text_color"], "common_red1_color")
             self.assertEqual(params["btn1_url"], "https://xlumi.cn")
-            self.assertIn("/btn-detail-light.png", params["btn1_i_l"])
-            self.assertIn("/btn-detail-dark.png", params["btn1_i_d"])
-            self.assertLessEqual(len(params["btn1_text"]), 4)
+            self.assertIn("/btn-site-light.png", params["btn1_i_l"])
+            self.assertIn("/btn-site-dark.png", params["btn1_i_d"])
+            self.assertEqual(params["btn1_text"], "打开站点")
             self.assertNotIn("·", params["header_title"])
             self.assertNotIn("·", params["v1"])
         finally:

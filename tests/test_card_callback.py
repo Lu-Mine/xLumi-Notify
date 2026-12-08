@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 
 from xlumi_notify.card_callback import (
+    build_expanded_detail_text,
     compute_card_callback_signature,
     parse_out_track_id,
     verify_card_callback_signature,
@@ -120,8 +121,12 @@ class TestCardCallback(unittest.TestCase):
         pm1 = resp1["cardData"]["cardParamMap"]
         self.assertEqual(pm1["detail_expanded"], "true")
         self.assertEqual(pm1["expand_btn_text"], "收起详情")
-        self.assertIn("Polumix 收到 3 条待审题目", pm1["detail_body"])
-        self.assertIn("queue：math", pm1["detail_body"])
+        self.assertIn("详情：Polumix 收到 3 条待审题目", pm1["detail_body"])
+        self.assertIn("状态：待审", pm1["detail_body"])
+        self.assertIn("数量：3 条", pm1["detail_body"])
+        # 展开只显示卡片自身字段的全文，绝不罗列 meta 原始键
+        self.assertNotIn("queue", pm1["detail_body"])
+        self.assertNotIn("事件键", pm1["detail_body"])
 
         # Second click -> collapses cleanly
         code2, resp2 = self._post("/card/callback", cb_body, headers=cb_headers)
@@ -130,6 +135,45 @@ class TestCardCallback(unittest.TestCase):
         self.assertEqual(pm2["detail_expanded"], "false")
         self.assertEqual(pm2["expand_btn_text"], "展开详情")
         self.assertEqual(pm2["detail_body"], "")
+
+
+class TestExpandedDetailShowsFullText(unittest.TestCase):
+    """展开的契约：把卡片正面被省略号截断的字段还原成全文，且不暴露原始 meta 键。"""
+
+    def test_truncated_headline_and_grid_values_are_shown_in_full(self) -> None:
+        long_summary = "同步 " + "甲" * 300 + "，OCR 校验全部通过"
+        long_target = "LumiNAS:/backups/" + "乙" * 100
+        long_snapshot = "snap-" + "丙" * 100
+        row = {
+            "source_id": "etscaper",
+            "event_key": "backup-1",
+            "event_type": "backup.succeeded",
+            "environment": "prod",
+            "severity": "info",
+            "title": "ETScaper 试卷同步",
+            "summary": long_summary,
+            "occurred_at": "2026-12-07T10:00:00Z",
+            "url": None,
+            "secondary_url": None,
+            "meta_json": json.dumps(
+                {"target": long_target, "snapshot_id": long_snapshot, "size_bytes": 1572864}
+            ),
+            "monitor_id": None,
+        }
+        body = build_expanded_detail_text(row)
+        # 正面 headline 只留 240 字、grid value 只留 80 字；展开必须给出完整值
+        self.assertIn("甲" * 300, body)
+        self.assertIn(long_target, body)
+        self.assertIn(long_snapshot, body)
+        # 标签是卡片自身的中文标签，不是 meta 原始键名
+        self.assertIn(f"详情：", body)
+        self.assertIn("快照：", body)
+        self.assertIn("目标：", body)
+        self.assertNotIn("snapshot_id", body)
+        self.assertNotIn("事件键", body)
+
+    def test_missing_event_returns_friendly_message(self) -> None:
+        self.assertIn("未找到", build_expanded_detail_text(None))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ import json
 import re
 from typing import Any
 
-from .clock import format_display_time, parse_iso_datetime
+from .dingtalk import build_card_context, render_card_layout
+from .models import NormalizedEvent
 
 
 OUT_TRACK_ID_RE = re.compile(r"^xlumi-notify-d(\d+)-e(\d+)-u(\d+)$")
@@ -45,38 +46,8 @@ def parse_out_track_id(out_track_id: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
-def build_expanded_detail_text(
-    event_row: dict[str, Any] | None,
-    *,
-    tz_offset_hours: int = 8,
-) -> str:
-    """Build concise multi-line detail text for in-place card expansion."""
-    if event_row is None:
-        return "未找到该卡片对应的事件记录。"
-
-    lines: list[str] = []
-    summary = str(event_row.get("summary") or "").strip()
-    if summary:
-        lines.append(f"摘要：{summary}")
-
-    event_type = str(event_row.get("event_type") or "")
-    source_id = str(event_row.get("source_id") or "")
-    environment = str(event_row.get("environment") or "")
-    severity = str(event_row.get("severity") or "")
-    lines.append(f"来源：{source_id} / {event_type}（{environment} · {severity}）")
-
-    occurred_raw = str(event_row.get("occurred_at") or "")
-    if occurred_raw:
-        try:
-            occurred_str = format_display_time(parse_iso_datetime(occurred_raw), tz_offset_hours)
-        except ValueError:
-            occurred_str = occurred_raw
-        lines.append(f"时间：{occurred_str}")
-
-    monitor_id = str(event_row.get("monitor_id") or "").strip()
-    if monitor_id:
-        lines.append(f"监控：{monitor_id}")
-
+def event_from_row(event_row: dict[str, Any]) -> NormalizedEvent:
+    """Rebuild a NormalizedEvent from an events-table row for layout rendering."""
     meta_raw = event_row.get("meta_json")
     meta: dict[str, Any] = {}
     if isinstance(meta_raw, str) and meta_raw.strip():
@@ -88,15 +59,52 @@ def build_expanded_detail_text(
             meta = {}
     elif isinstance(meta_raw, dict):
         meta = meta_raw
+    return NormalizedEvent(
+        source_id=str(event_row.get("source_id") or ""),
+        event_key=str(event_row.get("event_key") or ""),
+        event_type=str(event_row.get("event_type") or ""),
+        environment=str(event_row.get("environment") or ""),
+        severity=str(event_row.get("severity") or ""),
+        title=str(event_row.get("title") or ""),
+        summary=str(event_row.get("summary") or ""),
+        occurred_at=str(event_row.get("occurred_at") or ""),
+        url=event_row.get("url"),
+        secondary_url=event_row.get("secondary_url"),
+        meta=meta,
+        source_delivery_id=event_row.get("source_delivery_id"),
+        monitor_id=event_row.get("monitor_id"),
+    )
 
-    for key, val in meta.items():
-        if val is None or val == "":
-            continue
-        lines.append(f"{key}：{val}")
 
-    event_key = str(event_row.get("event_key") or "").strip()
-    if event_key:
-        lines.append(f"事件键：{event_key}")
+def build_expanded_detail_text(
+    event_row: dict[str, Any] | None,
+    *,
+    tz_offset_hours: int = 8,
+) -> str:
+    """Show the card's own fields in full — never a raw meta key/value dump.
+
+    The card face truncates headline (240), each grid value (80) and the detail
+    value (160). Expansion must reveal exactly those values in full, with the
+    same human labels the face uses. Rebuilding the registered layout is the
+    single source of truth, so expansion and face can never drift apart.
+    """
+    if event_row is None:
+        return "未找到该卡片对应的事件记录。"
+
+    event = event_from_row(event_row)
+    ctx = build_card_context(event, tz_offset_hours=tz_offset_hours)
+    _matched_key, layout = render_card_layout(event, ctx=ctx)
+
+    lines: list[str] = []
+    headline = (layout.headline or "").strip()
+    if headline:
+        lines.append(f"详情：{headline}")
+    for _icon, key, value in layout.grid_items:
+        if key and value and value != "-":
+            lines.append(f"{key}：{value}")
+    _icon, key, value = layout.detail_item
+    if key and value and value != "-":
+        lines.append(f"{key}：{value}")
 
     text = "\n".join(lines)
     if len(text) > 1500:
