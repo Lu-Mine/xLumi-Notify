@@ -27,7 +27,8 @@ from .wb2api_ops import Wb2apiOps, Wb2apiOpsError
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_ROUNDS = 10
+MAX_TOOL_ROUNDS = 20
+CHAT_TURN_RECOVERY_TTL_SECONDS = 1800
 WIKI_INDEX_TTL_SECONDS = 180.0
 WIKI_INDEX_MAX_NODES = 200
 WIKI_INDEX_MAX_DEPTH = 3
@@ -1088,17 +1089,13 @@ class DingTalkCloudClient:
 
         union_id = self.resolve_union_id(staff_id)
         path = f"/v1.0/todo/users/{quote(union_id, safe='')}/tasks"
-        detail_link = (
-            f"https://alidocs.dingtalk.com/i/nodes/{self._config.projects_base_id.strip()}"
-            if self._config.projects_base_id.strip()
-            else "https://www.dingtalk.com"
-        )
+        # 不传 detailUrl：走待办通知场景，钉钉建官方标准待办卡。
+        # 传 detailUrl 会变成第三方待办，点开跳 detailUrl 指向的页面（此前误指向项目清单 AI 表格）。
         body: dict[str, Any] = {
             "sourceId": f"lumi-{uuid.uuid4().hex[:16]}",
             "subject": cleaned_subject[:1024],
             "creatorId": union_id,
             "executorIds": [union_id],
-            "detailUrl": {"appUrl": detail_link, "pcUrl": detail_link},
             "isOnlyShowExecutor": True,
             "priority": priority,
             "todoType": "TODO",
@@ -2205,6 +2202,7 @@ class OpenAIChatClient:
             "model": self.model,
             "messages": messages,
             "temperature": 0.3,
+            "max_tokens": 512000,
         }
         if tools:
             payload["tools"] = tools
@@ -2291,6 +2289,7 @@ class ChatCardSession:
         async_stream: bool = True,
         monotonic_fn: Callable[[], float] | None = None,
         icon_base_url: str = DEFAULT_ICON_BASE_URL,
+        out_track_id: str | None = None,
     ) -> None:
         self._cloud = cloud
         self._config = config
@@ -2304,7 +2303,7 @@ class ChatCardSession:
         self._monotonic = monotonic_fn or time.monotonic
         self._icon_base_url = icon_base_url.rstrip("/")
 
-        self.out_track_id = f"lumi-chat-{uuid.uuid4().hex[:20]}"
+        self.out_track_id = out_track_id or f"lumi-chat-{uuid.uuid4().hex[:20]}"
         self.started = False
         self.start_failed = False
         self.flow_status = AI_CARD_STATUS_PROCESSING
@@ -2336,6 +2335,11 @@ class ChatCardSession:
             "config": json.dumps({"autoLayout": bool(wide)}, separators=(",", ":")),
             "autoLayout": "true" if wide else "false",
         }
+
+    def resume_existing(self) -> None:
+        """Attach to an existing card without recreating its OpenAPI instance."""
+        self.started = True
+        self.flow_status = AI_CARD_STATUS_PROCESSING
 
     def start(self, status_text: str = "正在思考…", *, auto_layout: bool = False) -> None:
         self._last_status_text = status_text
@@ -2746,9 +2750,11 @@ class BotChatHandler:
         stream_min_chars: int = 0,
         async_card_stream: bool | None = None,
         monotonic_fn: Callable[[], float] | None = None,
+        store: Any | None = None,
     ) -> None:
         self.config = config
         self._get_status = get_status_fn
+        self._store = store
         self._cloud = cloud_client or DingTalkCloudClient(
             config=config.dingtalk,
             tz_offset_hours=config.display_tz_offset_hours,
@@ -3067,9 +3073,13 @@ class BotChatHandler:
         user_text: str,
         *,
         card: ChatCardSession | None = None,
+        resume_snapshot: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
         """Run multi-step tool-calling chat completion. Returns (reply_text, is_error)."""
         cleaned = user_text.strip()
+        if resume_snapshot is not None:
+            current_user = next((m for m in reversed(resume_snapshot["messages"]) if m.get("role") == "user"), None)
+            cleaned = str((current_user or {}).get("content") or cleaned)
         if self._is_reset_command(cleaned):
             self._clear_history(user_id)
             return ("已清空当前对话上下文。", False)
@@ -3078,11 +3088,24 @@ class BotChatHandler:
             return ("对话模型尚未配置（请在服务端 .env 配置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）。", True)
 
         history = self._get_history(user_id)
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": BOT_SYSTEM_PROMPT},
-            *history,
-            {"role": "user", "content": cleaned},
-        ]
+        messages: list[dict[str, Any]] = (
+            list(resume_snapshot["messages"])
+            if resume_snapshot is not None
+            else [{"role": "system", "content": BOT_SYSTEM_PROMPT}, *history, {"role": "user", "content": cleaned}]
+        )
+        turn_id = str(resume_snapshot["turn_id"]) if resume_snapshot else uuid.uuid4().hex
+        started_at = str(resume_snapshot["started_at"]) if resume_snapshot else datetime.now(timezone.utc).isoformat()
+        tool_records: list[dict[str, Any]] = list(resume_snapshot.get("tool_calls", [])) if resume_snapshot else []
+        round_idx_start = int(resume_snapshot.get("round_index", 0)) if resume_snapshot else 0
+        if self._store is not None and card is not None and resume_snapshot is None:
+            card._turn_id = turn_id
+            self._store.create_chat_turn({
+                "turn_id": turn_id, "user_id": user_id,
+                "out_track_id": card.out_track_id if card else "",
+                "template_id": card._template_id if card else "",
+                "messages": messages, "round_index": 0,
+                "tool_calls": tool_records, "started_at": started_at,
+            })
 
         cancel_event = threading.Event()
         with self._lock:
@@ -3090,10 +3113,47 @@ class BotChatHandler:
 
         on_delta = (lambda _piece, full: card.push_text(full)) if card is not None else None
         reply_text = ""
+        cancelled = False
+        completed = False
+        turn_status = "done"
+        current_round = round_idx_start
         try:
+            if resume_snapshot is not None:
+                last_tool_message = next(
+                    (m for m in reversed(messages) if m.get("role") == "assistant" and m.get("tool_calls")),
+                    None,
+                )
+                if last_tool_message is not None:
+                    completed_ids = {str(m.get("tool_call_id")) for m in messages if m.get("role") == "tool"}
+                    for tc in last_tool_message["tool_calls"]:
+                        call_id = str(tc.get("id") or (tc.get("function") or {}).get("name") or "")
+                        if call_id in completed_ids:
+                            continue
+                        fn = tc.get("function") or {}
+                        record = next((item for item in tool_records if item.get("id") == call_id), None)
+                        if record is not None and record.get("status") == "done":
+                            result = record.get("result", {})
+                        elif record is not None and record.get("status") == "executing":
+                            result = {"error": "执行结果未知；为避免重复写入，本次续跑不会重试该操作。"}
+                        else:
+                            record = record or {"id": call_id, "name": str(fn.get("name") or ""), "arguments": str(fn.get("arguments") or "{}")}
+                            record["status"] = "executing"
+                            if record not in tool_records:
+                                tool_records.append(record)
+                            self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx_start, tool_calls=tool_records)
+                            result = self._execute_tool(user_id, record["name"], record["arguments"])
+                            record.update(status="done", result=result)
+                        messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
+                        completed_ids.add(call_id)
+                        self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx_start, tool_calls=tool_records)
+                    tool_round_count = sum(1 for m in messages if m.get("role") == "assistant" and m.get("tool_calls"))
+                    if round_idx_start < tool_round_count:
+                        round_idx_start = tool_round_count
+                        self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx_start, tool_calls=tool_records)
             if card is not None:
                 card.push_progress("正在思考…")
-            for round_idx in range(MAX_TOOL_ROUNDS):
+            for round_idx in range(round_idx_start, MAX_TOOL_ROUNDS):
+                current_round = round_idx
                 self._raise_if_cancelled(cancel_event)
                 try:
                     resp = self._call_llm(
@@ -3105,22 +3165,26 @@ class BotChatHandler:
                 except _TurnCancelled:
                     raise
                 except urllib.error.HTTPError as exc:
+                    turn_status = "failed"
                     err_body = exc.read().decode("utf-8", errors="replace")[:200]
                     logger.warning("Bot LLM HTTP %s: %s", exc.code, err_body)
                     return (f"调用模型失败（HTTP {exc.code}），请稍后重试。", True)
                 except Exception as exc:
+                    turn_status = "failed"
                     logger.warning("Bot LLM call failed: %s", exc)
                     return (f"调用模型异常：{str(exc)[:160]}", True)
 
                 self._raise_if_cancelled(cancel_event)
                 choices = resp.get("choices") or []
                 if not choices:
+                    turn_status = "failed"
                     return ("模型未返回有效内容。", True)
                 msg = choices[0].get("message") or {}
                 tool_calls = msg.get("tool_calls") or []
 
                 if not tool_calls:
                     reply_text = str(msg.get("content") or "").strip() or "（无文本回复）"
+                    completed = True
                     break
 
                 messages.append(
@@ -3130,6 +3194,14 @@ class BotChatHandler:
                         "tool_calls": tool_calls,
                     }
                 )
+                for tc in tool_calls:
+                    call_id = str(tc.get("id") or (tc.get("function") or {}).get("name") or "")
+                    if not any(item.get("id") == call_id for item in tool_records):
+                        fn = tc.get("function") or {}
+                        tool_records.append({"id": call_id, "name": str(fn.get("name") or ""),
+                                             "arguments": str(fn.get("arguments") or "{}"), "status": "pending"})
+                if self._store is not None and card is not None:
+                    self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx, tool_calls=tool_records)
                 for tc_idx, tc in enumerate(tool_calls):
                     self._raise_if_cancelled(cancel_event)
                     fn = tc.get("function") or {}
@@ -3142,31 +3214,106 @@ class BotChatHandler:
                         total = len(tool_calls)
                         suffix = f"（{tc_idx + 1}/{total}）" if total > 1 else ""
                         card.push_progress(f"{hint}{suffix}")
-                    result = self._execute_tool(user_id, fn_name, fn_args)
+                    call_id = str(tc.get("id") or fn_name)
+                    previous = next((item for item in tool_records if item.get("id") == call_id), None)
+                    if previous is not None and previous.get("status") == "done":
+                        result = previous.get("result", {})
+                    elif previous is not None and previous.get("status") == "executing":
+                        result = {"error": "执行结果未知；为避免重复写入，本次续跑不会重试该操作。"}
+                    else:
+                        record = previous or {"id": call_id, "name": fn_name, "arguments": fn_args}
+                        record["status"] = "executing"
+                        if previous is None:
+                            tool_records.append(record)
+                        if self._store is not None and card is not None:
+                            self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx, tool_calls=tool_records)
+                        result = self._execute_tool(user_id, fn_name, fn_args)
+                        record.update(status="done", result=result)
                     if card is not None:
                         card.record_tool_action(fn_name, result)
                     messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": str(tc.get("id") or fn_name),
+                            "tool_call_id": call_id,
                             "content": json.dumps(result, ensure_ascii=False),
                         }
                     )
+                    if self._store is not None and card is not None:
+                        self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx, tool_calls=tool_records)
+                if self._store is not None and card is not None:
+                    self._store.update_chat_turn(turn_id, messages=messages, round_index=round_idx + 1, tool_calls=tool_records)
                 if card is not None:
                     card.set_status("正在整理回复…")
                     card.push_progress("正在整理回复…")
             else:
                 reply_text = "工具调用轮次过多，请把问题拆分后再试。"
         except _TurnCancelled:
+            cancelled = True
+            raise
+        except Exception:
+            turn_status = "failed"
             raise
         finally:
+            if self._store is not None and card is not None:
+                status = "cancelled" if cancelled else ("done" if completed else ("running" if turn_status == "done" else turn_status))
+                self._store.update_chat_turn(
+                    turn_id, messages=messages, round_index=current_round,
+                    tool_calls=tool_records, status=status,
+                )
             with self._lock:
                 if self._active_turns.get(user_id) is cancel_event:
                     self._active_turns.pop(user_id, None)
 
+        if resume_snapshot is not None:
+            user_index = max((i for i, item in enumerate(messages) if item.get("role") == "user"), default=0)
+            history = messages[1:user_index]
         new_history = [*history, {"role": "user", "content": cleaned}, {"role": "assistant", "content": reply_text}]
         self._save_history(user_id, new_history)
         return (reply_text, False)
+
+    def resume_turn(self, snapshot: dict[str, Any]) -> None:
+        """Resume a persisted card turn; intended to run in a daemon thread."""
+        if self._store is None:
+            return
+        started = datetime.fromisoformat(str(snapshot["started_at"]))
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - started.astimezone(timezone.utc)).total_seconds() > CHAT_TURN_RECOVERY_TTL_SECONDS:
+            self._store.set_chat_turn_status(str(snapshot["turn_id"]), "expired")
+            try:
+                self._cloud.stream_chat_card(out_track_id=str(snapshot["out_track_id"]),
+                    content="这条太久了，请重发", is_finalize=True, is_error=False)
+                self._cloud.update_chat_card(out_track_id=str(snapshot["out_track_id"]), card_params={
+                    "flowStatus": AI_CARD_STATUS_FINISHED, "content": "这条太久了，请重发",
+                    "summary": "这条太久了，请重发", "error_text": "这条太久了，请重发"})
+            except Exception as exc:
+                logger.warning("Failed to notify expired chat turn %s: %s", snapshot["turn_id"], exc)
+            return
+        card = ChatCardSession(cloud=self._cloud, config=self.config.dingtalk,
+            user_id=str(snapshot["user_id"]), template_id=str(snapshot["template_id"]),
+            throttle_seconds=self._stream_throttle_seconds, min_chars=self._stream_min_chars,
+            async_stream=self._async_card_stream, monotonic_fn=self._monotonic,
+            out_track_id=str(snapshot["out_track_id"]))
+        card.resume_existing()
+        card._turn_id = str(snapshot["turn_id"])
+        try:
+            reply, is_error = self._run_chat_turn(str(snapshot["user_id"]), "", card=card, resume_snapshot=snapshot)
+            if is_error:
+                card.fail(reply)
+                self._store.set_chat_turn_status(str(snapshot["turn_id"]), "failed")
+            else:
+                card.finish(reply)
+                self._store.set_chat_turn_status(str(snapshot["turn_id"]), "done")
+        except _TurnCancelled:
+            card.finish_cancelled()
+            self._store.set_chat_turn_status(str(snapshot["turn_id"]), "cancelled")
+        except Exception as exc:
+            logger.exception("Failed to resume chat turn %s", snapshot["turn_id"])
+            self._store.set_chat_turn_status(str(snapshot["turn_id"]), "failed")
+            try:
+                card.fail(str(exc)[:160])
+            except Exception:
+                logger.exception("Failed to fail recovered chat card")
 
     def generate_reply(self, user_id: str, user_text: str) -> str:
         """Run multi-step tool-calling chat completion and return assistant reply."""
@@ -3280,7 +3427,13 @@ class BotChatHandler:
                         self._reply_fn(session_webhook, normalize_chat_markdown(reply))
                 elif session_webhook:
                     self._reply_fn(session_webhook, normalize_chat_markdown(reply))
+                if self._store is not None and card is not None:
+                    self._store.set_chat_turn_status(
+                        str(getattr(card, "_turn_id", "")), "failed" if is_error else "done"
+                    )
             except _TurnCancelled:
+                if self._store is not None and card is not None:
+                    self._store.set_chat_turn_status(str(getattr(card, "_turn_id", "")), "cancelled")
                 if card is not None and card.started:
                     try:
                         card.finish_cancelled()
@@ -3292,6 +3445,8 @@ class BotChatHandler:
                     except Exception:
                         logger.warning("Failed to send cancel ack via sessionWebhook")
             except Exception as exc:
+                if self._store is not None and card is not None:
+                    self._store.set_chat_turn_status(str(getattr(card, "_turn_id", "")), "failed")
                 logger.exception("Failed to process DingTalk bot chat reply")
                 if card is not None and card.started:
                     try:

@@ -18,6 +18,7 @@ from xlumi_notify.bot_chat import (
     BotChatHandler,
     ChatCardSession,
     DingTalkCloudClient,
+    OpenAIChatClient,
     TOOL_STATUS_HINTS,
     _TurnCancelled,
     compute_bot_callback_signature,
@@ -30,6 +31,7 @@ from xlumi_notify.bot_chat import (
     verify_bot_callback_signature,
 )
 from xlumi_notify.clock import FakeClock
+from xlumi_notify.db import NotifyStore
 from xlumi_notify.models import AppConfig, DingTalkConfig, ProjectRuntimeConfig, SendOutcome, SystemdUnitConfig
 from xlumi_notify.ops_probes import OpsProbeService
 from xlumi_notify.worker import NotifyEngine
@@ -382,6 +384,162 @@ class TestDingTalkCloudClient(unittest.TestCase):
 
 
 class TestBotChat(unittest.TestCase):
+    def test_chat_completion_request_budget_and_round_limit(self) -> None:
+        from xlumi_notify.bot_chat import MAX_TOOL_ROUNDS
+        self.assertEqual(MAX_TOOL_ROUNDS, 20)
+        client = OpenAIChatClient(base_url="https://example.test/v1", api_key="key", model="test")
+        request = client._build_request([])  # noqa: SLF001
+        self.assertEqual(json.loads(request.data.decode("utf-8"))["max_tokens"], 512000)
+
+    def test_notify_engine_starts_recovery_for_running_turns(self) -> None:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            cfg = AppConfig(db_path=str(Path(td) / "startup.sqlite3"), dingtalk=DingTalkConfig(mode="mock"))
+            store = NotifyStore(cfg.db_path)
+            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+            snapshot = {"turn_id": "startup", "user_id": "owner1", "out_track_id": "lumi-chat-startup",
+                "template_id": "tpl", "messages": [], "round_index": 0, "tool_calls": [], "started_at": now}
+            store.create_chat_turn(snapshot)
+            started = __import__("threading").Event()
+            seen: list[dict[str, Any]] = []
+            def resume(_handler: Any, item: dict[str, Any]) -> None:
+                seen.append(item)
+                started.set()
+            with patch.object(BotChatHandler, "resume_turn", resume):
+                engine = NotifyEngine(cfg, clock=FakeClock(), store=store)
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(seen[0]["turn_id"], "startup")
+                finally:
+                    engine.close()
+
+    def test_recovery_resumes_existing_snapshot_and_marks_done(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = NotifyStore(str(Path(td) / "turns.sqlite3"))
+            cfg = AppConfig(dingtalk=DingTalkConfig(mode="app_oto", chat_card_template_id="tpl"))
+            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+            messages = [{"role": "system", "content": BOT_SYSTEM_PROMPT}, {"role": "user", "content": "你好"}]
+            store.create_chat_turn({"turn_id": "turn-resume", "user_id": "owner1", "out_track_id": "lumi-chat-fixed",
+                "template_id": "tpl", "messages": messages, "round_index": 0, "tool_calls": [], "started_at": now})
+
+            class _Cloud:
+                def __init__(self) -> None:
+                    self.updates: list[dict[str, Any]] = []
+                def update_chat_card(self, *, out_track_id: str, card_params: dict[str, Any]) -> None:
+                    self.updates.append(card_params)
+                def stream_chat_card(self, **kwargs: Any) -> None:
+                    pass
+
+            cloud = _Cloud()
+            llm = _FakeStreamingLLM([[_sse_line({"choices": [{"delta": {"content": "已续上"}}]}), b"data: [DONE]\\n"]])
+            handler = BotChatHandler(config=cfg, get_status_fn=lambda _limit: {}, cloud_client=cloud,
+                llm_client=llm, store=store, async_card_stream=False)
+            try:
+                handler.resume_turn(store.list_running_chat_turns()[0])
+                self.assertEqual(llm.calls[0], messages)
+                self.assertEqual(store.list_running_chat_turns(), [])
+                self.assertTrue(any(p.get("flowStatus") == AI_CARD_STATUS_FINISHED for p in cloud.updates))
+            finally:
+                store.close()
+
+    def test_recovery_reuses_completed_tool_result_without_reexecution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = NotifyStore(str(Path(td) / "turns.sqlite3"))
+            cfg = AppConfig(dingtalk=DingTalkConfig(mode="app_oto", chat_card_template_id="tpl"))
+            assistant_tool_call = {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "write-1", "type": "function", "function": {"name": "update_project_progress", "arguments": '{"project_id":"etscaper"}'}}]}
+            messages = [{"role": "system", "content": BOT_SYSTEM_PROMPT}, {"role": "user", "content": "更新进度"},
+                        assistant_tool_call, {"role": "tool", "tool_call_id": "write-1", "content": '{"ok":true}'}]
+            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+            store.create_chat_turn({"turn_id": "dedupe", "user_id": "owner1", "out_track_id": "lumi-chat-dedupe",
+                "template_id": "tpl", "messages": messages, "round_index": 1,
+                "tool_calls": [{"id": "write-1", "name": "update_project_progress", "arguments": '{"project_id":"etscaper"}', "status": "done", "result": {"ok": True}}], "started_at": now})
+
+            class _Cloud:
+                def update_chat_card(self, **kwargs: Any) -> None:
+                    pass
+                def stream_chat_card(self, **kwargs: Any) -> None:
+                    pass
+
+            llm = _FakeStreamingLLM([[_sse_line({"choices": [{"delta": {"content": "进度已更新"}}]}), b"data: [DONE]\\n"]])
+            handler = BotChatHandler(config=cfg, get_status_fn=lambda _limit: {}, cloud_client=_Cloud(), llm_client=llm, store=store, async_card_stream=False)
+            executed: list[str] = []
+            handler._execute_tool = lambda *_args: (executed.append("called") or {"ok": False})  # noqa: SLF001
+            try:
+                handler.resume_turn(store.list_running_chat_turns()[0])
+                self.assertEqual(executed, [])
+                self.assertEqual(store.list_running_chat_turns(), [])
+            finally:
+                store.close()
+
+    def test_recovered_turn_can_be_cancelled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = NotifyStore(str(Path(td) / "turns.sqlite3"))
+            cfg = AppConfig(dingtalk=DingTalkConfig(mode="app_oto", chat_card_template_id="tpl"))
+            now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+            store.create_chat_turn({"turn_id": "cancel", "user_id": "owner1", "out_track_id": "lumi-chat-cancel",
+                "template_id": "tpl", "messages": [{"role": "system", "content": BOT_SYSTEM_PROMPT}, {"role": "user", "content": "继续"}],
+                "round_index": 0, "tool_calls": [], "started_at": now})
+
+            class _Cloud:
+                def update_chat_card(self, **kwargs: Any) -> None:
+                    pass
+                def stream_chat_card(self, **kwargs: Any) -> None:
+                    pass
+
+            class _CancellingLLM:
+                is_configured = True
+                def stream_complete(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+                    self.cancelled = handler.cancel_current_turn("owner1")
+                    kwargs["cancel_event"].set()
+                    BotChatHandler._raise_if_cancelled(kwargs["cancel_event"])
+                    return {"choices": []}
+
+            llm = _CancellingLLM()
+            handler = BotChatHandler(config=cfg, get_status_fn=lambda _limit: {}, cloud_client=_Cloud(), llm_client=llm, store=store, async_card_stream=False)
+            try:
+                handler.resume_turn(store.list_running_chat_turns()[0])
+                self.assertTrue(llm.cancelled)
+                self.assertFalse(store.list_running_chat_turns())
+                self.assertEqual(store._conn.execute("SELECT status FROM chat_turns WHERE turn_id='cancel'").fetchone()[0], "cancelled")
+            finally:
+                store.close()
+
+    def test_expired_recovery_does_not_call_llm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = NotifyStore(str(Path(td) / "turns.sqlite3"))
+            cfg = AppConfig(dingtalk=DingTalkConfig(mode="app_oto", chat_card_template_id="tpl"))
+            llm = _FakeStreamingLLM([])
+            handler = BotChatHandler(config=cfg, get_status_fn=lambda _limit: {}, llm_client=llm, store=store)
+            snapshot = {"turn_id": "old", "user_id": "owner1", "out_track_id": "lumi-chat-old", "template_id": "tpl",
+                "messages": [], "round_index": 0, "tool_calls": [], "started_at": "2000-01-01T00:00:00+00:00"}
+            try:
+                store.create_chat_turn(snapshot)
+                handler.resume_turn(store.list_running_chat_turns()[0])
+                self.assertEqual(store.list_running_chat_turns(), [])
+                self.assertEqual(llm.calls, [])
+                self.assertEqual(store._conn.execute("SELECT status FROM chat_turns WHERE turn_id='old'").fetchone()[0], "expired")
+            finally:
+                store.close()
+
+    def test_chat_turn_snapshot_persists_and_clears_running_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = NotifyStore(str(Path(td) / "turns.sqlite3"))
+            try:
+                snapshot = {"turn_id": "turn-1", "user_id": "owner1", "out_track_id": "lumi-chat-abc",
+                    "template_id": "tpl", "messages": [{"role": "user", "content": "hi"}],
+                    "round_index": 2, "tool_calls": [{"id": "call-1", "status": "done", "result": {"ok": True}}],
+                    "started_at": "2026-01-01T00:00:00+00:00"}
+                store.create_chat_turn(snapshot)
+                rows = store.list_running_chat_turns()
+                self.assertEqual(rows[0]["messages"], snapshot["messages"])
+                self.assertEqual(rows[0]["tool_calls"], snapshot["tool_calls"])
+                store.update_chat_turn("turn-1", messages=snapshot["messages"], round_index=3,
+                    tool_calls=snapshot["tool_calls"], status="done")
+                self.assertEqual(store.list_running_chat_turns(), [])
+            finally:
+                store.close()
+
     def test_signature_verification(self) -> None:
         now_ms = int(time.time() * 1000)
         ts = str(now_ms)

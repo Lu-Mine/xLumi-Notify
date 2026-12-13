@@ -98,6 +98,7 @@ class NotifyEngine:
             cloud_client=self.dingtalk_cloud,
             ops_probes=self.ops_probes,
             wb2api_ops=self.wb2api_ops,
+            store=self.store,
         )
 
         self._wake_event = threading.Event()
@@ -123,6 +124,14 @@ class NotifyEngine:
         if recovered:
             logger.warning("Recovered %d in-flight deliveries after restart", recovered)
         self.store.sync_monitors(self.config.monitors, self.clock.now())
+        for snapshot in self.store.list_running_chat_turns():
+            thread = threading.Thread(
+                target=self.bot_chat.resume_turn,
+                args=(snapshot,),
+                name=f"xlumi-chat-recovery-{str(snapshot['turn_id'])[:8]}",
+                daemon=True,
+            )
+            thread.start()
 
     def close(self) -> None:
         self.stop_worker()

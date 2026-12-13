@@ -106,6 +106,19 @@ CREATE TABLE IF NOT EXISTS internal_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS chat_turns (
+    turn_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    out_track_id TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    messages_json TEXT NOT NULL,
+    round_index INTEGER NOT NULL DEFAULT 0,
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_turns_status ON chat_turns(status, started_at);
 """
 
 
@@ -150,6 +163,44 @@ class NotifyStore:
                 raise
             else:
                 self._conn.execute("COMMIT")
+
+    def create_chat_turn(self, snapshot: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """INSERT INTO chat_turns (
+                    turn_id, user_id, out_track_id, template_id, messages_json,
+                    round_index, tool_calls_json, started_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running')""",
+                (
+                    snapshot["turn_id"], snapshot["user_id"], snapshot["out_track_id"],
+                    snapshot["template_id"], json.dumps(snapshot["messages"], ensure_ascii=False),
+                    snapshot.get("round_index", 0), json.dumps(snapshot.get("tool_calls", []), ensure_ascii=False),
+                    snapshot["started_at"],
+                ),
+            )
+
+    def update_chat_turn(self, turn_id: str, *, messages: list[dict[str, Any]], round_index: int,
+                         tool_calls: list[dict[str, Any]], status: str = "running") -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE chat_turns SET messages_json=?, round_index=?, tool_calls_json=?, status=? WHERE turn_id=?",
+                (json.dumps(messages, ensure_ascii=False), round_index,
+                 json.dumps(tool_calls, ensure_ascii=False), status, turn_id),
+            )
+
+    def list_running_chat_turns(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [dict(row) for row in self._conn.execute(
+                "SELECT * FROM chat_turns WHERE status='running' ORDER BY started_at"
+            ).fetchall()]
+        for row in rows:
+            row["messages"] = json.loads(row.pop("messages_json"))
+            row["tool_calls"] = json.loads(row.pop("tool_calls_json"))
+        return rows
+
+    def set_chat_turn_status(self, turn_id: str, status: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE chat_turns SET status=? WHERE turn_id=?", (status, turn_id))
 
     def recover_inflight_deliveries(self, now: datetime) -> int:
         """Move any deliveries interrupted mid-send back to pending after restart."""
