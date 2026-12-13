@@ -336,21 +336,6 @@
       "todo_prefix": "[IYKYK]"
     },
     {
-      "project_id": "orrery",
-      "name": "Orrery",
-      "github_repo": "Lu-Mine/Orrery",
-      "default_branch": "main",
-      "site_url": "https://hbd.xlumi.cn",
-      "systemd_units": [],
-      "docker_containers": [],
-      "health_urls": [],
-      "log_paths": [
-        "/www/wwwlogs/hbd.xlumi.cn.error.log"
-      ],
-      "wiki_folder": "Orrery",
-      "todo_prefix": "[Orrery]"
-    },
-    {
       "project_id": "lumetry",
       "name": "Lumetry",
       "github_repo": "Lu-Mine/Lumetry",

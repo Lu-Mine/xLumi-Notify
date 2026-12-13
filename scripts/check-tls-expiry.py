@@ -33,7 +33,6 @@ DEFAULT_DOMAINS = (
     "syn.xlumi.cn",
     "ets.xlumi.cn",
     "n0t1fy.xlumi.cn",
-    "hbd.xlumi.cn",
     "api.xlumi.cn",
 )
 
@@ -44,7 +43,6 @@ FALLBACK_PROJECTS = {
     "syn.xlumi.cn": "synconym",
     "ets.xlumi.cn": "etscaper",
     "n0t1fy.xlumi.cn": "xlumi-notify",
-    "hbd.xlumi.cn": "orrery",
     "api.xlumi.cn": "infra",
 }
 
