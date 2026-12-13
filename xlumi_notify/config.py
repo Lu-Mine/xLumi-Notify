@@ -320,9 +320,15 @@ def load_config(
             raise ConfigError(f"Invalid source entry missing source_id: {item!r}")
         token_env = str(item.get("token_env", "")).strip()
         token = _env_str(token_env) if token_env else str(item.get("token", "")).strip()
+        secret_env = str(item.get("webhook_secret_env", "")).strip()
+        webhook_secret = _env_str(secret_env) if secret_env else str(item.get("webhook_secret", "")).strip()
+        if secret_env and not webhook_secret and is_live_mode:
+            raise ConfigError(
+                f"Missing webhook secret for source {source_id!r} (set env var {secret_env})"
+            )
         if not token and dev_enabled:
             token = f"dev-token-{source_id}"
-        if not token:
+        if not token and not webhook_secret:
             if is_live_mode:
                 raise ConfigError(
                     f"Missing token for source {source_id!r} (set env var {token_env or '<token>'})"
@@ -336,6 +342,7 @@ def load_config(
             token=token,
             allowed_event_types=allowed_events or ("*",),
             allowed_monitors=allowed_monitors,
+            webhook_secret=webhook_secret,
         )
 
     monitors: list[MonitorConfig] = []

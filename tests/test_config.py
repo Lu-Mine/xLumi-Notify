@@ -48,6 +48,7 @@ class TestConfig(unittest.TestCase):
             "GITHUB_WEBHOOK_SECRET": "gh-prod-secret",
             "SOURCE_TOKEN_WINDOWS_BACKUP": "tok-win",
             "SOURCE_TOKEN_XLUMI_APPS": "tok-app",
+            "NEWAPI_ROUTEK_WEBHOOK_SECRET": "routek-secret",
             "DINGTALK_WEBHOOK_URL": "https://oapi.dingtalk.com/robot/send?access_token=dummy",
             "DINGTALK_SECRET": "SECdummy",
             "DINGTALK_AT_ON_ERROR": "mobiles",
@@ -59,6 +60,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.dingtalk.at_on_error, "mobiles")
             self.assertEqual(cfg.dingtalk.at_mobiles, ("13800000000",))
             self.assertEqual(cfg.sources["windows-backup"].token, "tok-win")
+            self.assertEqual(cfg.sources["routek"].webhook_secret, "routek-secret")
 
     def test_dev_cannot_combine_with_webhook_mode(self) -> None:
         with mock.patch.dict(os.environ, {"DINGTALK_MODE": "webhook"}, clear=True):
@@ -84,6 +86,7 @@ class TestConfig(unittest.TestCase):
             "GITHUB_WEBHOOK_SECRET": "gh-prod-secret",
             "SOURCE_TOKEN_WINDOWS_BACKUP": "tok-win",
             "SOURCE_TOKEN_XLUMI_APPS": "tok-app",
+            "NEWAPI_ROUTEK_WEBHOOK_SECRET": "routek-secret",
             "DINGTALK_APP_KEY": "ding_test_key",
             "DINGTALK_APP_SECRET": "ding_test_secret",
             "DINGTALK_OTO_USER_IDS": "manager1234",

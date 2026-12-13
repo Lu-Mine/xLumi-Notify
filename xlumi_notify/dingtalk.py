@@ -858,6 +858,32 @@ def _style_dsm(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     )
 
 
+def _style_balance(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
+    """中转站额度提醒：站点、剩余额度、类型，按钮直达充值页。"""
+    site = _meta_str(event.meta, "site")
+    balance = _meta_str(event.meta, "balance")
+    kind = _meta_str(event.meta, "kind")
+    buttons = (
+        (("去充值", event.url, event.url, "btn-site"),) if event.url else ()
+    )
+    return CardLayout(
+        header_color="orange",
+        type_icon_key="status-warn",
+        label="余额提醒",
+        header_title=_with_suffix("余额提醒", "" if site == "-" else site),
+        headline=_escape_md_inline(event.summary),
+        source_label="额度",
+        grid_items=(
+            ("cat-info", "余额", balance),
+            ("cat-layers", "类型", kind),
+            ("cat-source", "站点", site),
+            ("cat-clock", "时间", ctx.time_label),
+        ),
+        detail_item=("", "", ""),
+        buttons=buttons,
+    )
+
+
 def _style_severity(event: NormalizedEvent, ctx: CardContext) -> CardLayout:
     """Fallback for unregistered event types: readable severity layout, never the raw type string."""
     header_color, type_icon_key = SEVERITY_STYLES.get(event.severity, ("blue", "status-info"))
@@ -907,6 +933,7 @@ TYPE_STYLES: dict[str, TypeStyle] = {
     "service.up": TypeStyle("服务", _style_service),
     "service.cert_expiring": TypeStyle("服务", _style_service),
     "service.dsm_alert": TypeStyle("NAS", _style_dsm),
+    "service.balance_low": TypeStyle("余额", _style_balance),
     "task": TypeStyle("任务", _style_task),
     "task.finished": TypeStyle("任务", _style_task),
     "task.failed": TypeStyle("任务", _style_task),

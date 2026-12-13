@@ -29,7 +29,9 @@ from .dingtalk import (
 from .events import (
     authenticate_source,
     parse_dsm_alert,
+    parse_newapi_alert,
     parse_unified_event,
+    verify_newapi_signature,
 )
 from .github import parse_github_webhook, verify_github_signature
 from .magpie import poll_magpie_usage
@@ -277,6 +279,38 @@ class NotifyEngine:
         """DSM 自定义 Webhook 的落点：不要求调用方按事件契约拼 body。"""
         source = authenticate_source(headers, self.config)
         event = parse_dsm_alert(payload, source, self.clock)
+        result = self.ingest_normalized_event(event)
+        http_status = 200 if result.status in ("duplicate", "suppressed") else 202
+        return (
+            http_status,
+            {
+                "status": result.status,
+                "event_id": result.event_id,
+                "delivery_id": result.delivery_id,
+                "reason": result.reason,
+                "event_key": event.event_key,
+            },
+        )
+
+    def handle_newapi_alert(
+        self,
+        *,
+        headers: dict[str, str],
+        raw_body: bytes,
+        source_id: str,
+        payload: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """new-api 站点的额度提醒：按 path 里的 source 验签，不要求调用方拼事件契约。"""
+        source = self.config.sources.get(source_id)
+        if source is None:
+            return 404, {"error": "unknown_source"}
+        if source.webhook_secret:
+            verify_newapi_signature(headers, raw_body, source)
+        else:
+            authed = authenticate_source(headers, self.config)
+            if authed.source_id != source.source_id:
+                raise AuthError("Token does not belong to this source")
+        event = parse_newapi_alert(payload, source, self.clock)
         result = self.ingest_normalized_event(event)
         http_status = 200 if result.status in ("duplicate", "suppressed") else 202
         return (

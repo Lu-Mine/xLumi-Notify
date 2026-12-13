@@ -93,6 +93,14 @@
         "ecs-pg-backup",
         "ecs-sqlite-backup"
       ]
+    },
+    {
+      "source_id": "routek",
+      "webhook_secret_env": "NEWAPI_ROUTEK_WEBHOOK_SECRET",
+      "allowed_event_types": [
+        "service.balance_low"
+      ],
+      "allowed_monitors": []
     }
   ],
   "monitors": [

@@ -61,6 +61,8 @@ class SourceConfig:
     token: str
     allowed_event_types: tuple[str, ...] = ("*",)
     allowed_monitors: tuple[str, ...] = ()
+    # new-api 类站点的 Webhook Secret：只用来验 X-Webhook-Signature，不进 URL。
+    webhook_secret: str = ""
 
 
 MONITOR_KINDS = ("heartbeat", "probe")

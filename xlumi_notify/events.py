@@ -5,10 +5,13 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import hmac
+import html
 import re
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from .clock import Clock, format_iso_datetime, parse_iso_datetime
+from .clock import Clock, UTC, format_iso_datetime, parse_iso_datetime
 from .models import AppConfig, NormalizedEvent, SourceConfig
 
 
@@ -294,3 +297,147 @@ def parse_dsm_alert(
         meta=meta,
     )
 
+
+
+NEWAPI_EVENT_TYPE = "service.balance_low"
+# 站点自己的「跌破阈值只提醒一次」闩锁之外，再按类型做一段冷却：第三方重送和
+# 阈值附近抖动都不会变成第二条卡，冷却过后的真实新增量照常报。
+NEWAPI_ALERT_WINDOW_SECONDS = 1800
+NEWAPI_NOTIFY_TYPES = {"quota_exceed": NEWAPI_EVENT_TYPE}
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_SPRINTF_EXTRA_RE = re.compile(r"%!\(EXTRA.*$", re.S)
+_HREF_RE = re.compile(r"<a[^>]*href=['\"](https?://[^'\"]+)['\"]", re.I)
+
+
+def verify_newapi_signature(headers: dict[str, str], raw_body: bytes, source: SourceConfig) -> None:
+    """校验 new-api 的 X-Webhook-Signature（hex HMAC-SHA256，直接对原始 body 计算）。
+
+    Worker 模式下站点会额外带 ``Authorization: Bearer <secret>``，两条都接受；没有配
+    secret 的 source 走 source token 兜底（手动触发/测试用）。
+    """
+    if not source.webhook_secret:
+        return
+    signature = headers.get("x-webhook-signature", "").strip()
+    if signature:
+        expected = hmac.new(
+            source.webhook_secret.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(expected, signature.lower()):
+            return
+        raise AuthError("Invalid X-Webhook-Signature")
+
+    auth_header = headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        if hmac.compare_digest(auth_header[7:].strip(), source.webhook_secret):
+            return
+    raise AuthError("Missing webhook signature")
+
+
+def _newapi_text(raw: Any, max_len: int = 500) -> str:
+    """把站点推来的 content 收敛成一行：去标签、实体、占位符和旧版 Sprintf 残留。"""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.replace("{{value}}", " ")
+    text = _SPRINTF_EXTRA_RE.sub(" ", text)
+    text = _TAG_RE.sub(" ", text)
+    return _clean_single_line(html.unescape(text), max_len)
+
+
+def _newapi_links(payload: dict[str, Any]) -> list[str]:
+    """充值链接：新版在 values 里，旧版在 content 的 <a href> 里，两处都取。"""
+    found: list[str] = []
+    values = payload.get("values")
+    if isinstance(values, list):
+        for value in values:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned.startswith(("http://", "https://")):
+                    found.append(cleaned)
+    raw_content = payload.get("content")
+    if isinstance(raw_content, str):
+        found.extend(_HREF_RE.findall(raw_content))
+    links: list[str] = []
+    for link in found:
+        if link not in links:
+            links.append(link)
+    return links
+
+
+def parse_newapi_alert(
+    payload: Any,
+    source: SourceConfig,
+    clock: Clock,
+) -> NormalizedEvent:
+    """Normalize a new-api (通用中转站) webhook POST as one balance alert.
+
+    new-api 只在用户设置里绑一个 Webhook URL + Secret，body 固定是
+    ``{type,title,content,values,timestamp}``；我们只认额度类通知，其余类型按越权拒绝。
+    """
+    if not isinstance(payload, dict):
+        raise ValidationError("new-api payload must be a JSON object")
+
+    notify_type = str(payload.get("type") or "").strip()
+    event_type = NEWAPI_NOTIFY_TYPES.get(notify_type)
+    if event_type is None:
+        raise ForbiddenError(f"Unsupported new-api notify type {notify_type!r}")
+    if not _matches_pattern(event_type, source.allowed_event_types):
+        raise ForbiddenError(
+            f"Source {source.source_id!r} is not allowed to emit event_type {event_type!r}"
+        )
+
+    values = payload.get("values")
+    values = values if isinstance(values, list) else []
+    title = _clean_single_line(str(payload.get("title") or ""), 120)
+    balance = _clean_single_line(str(values[1]), 64) if len(values) > 1 and isinstance(values[1], str) else ""
+    if not balance:
+        # 老版本会把 content 里的 {{value}} 原样留下，此时从正文里捞「剩余额度」后的那段。
+        content_text = _newapi_text(payload.get("content"))
+        match = re.search(
+            r"(?:剩余额度|remaining quota)[^0-9]{0,16}?([$¥€£]?\s?[0-9][0-9,]*(?:\.[0-9]+)?)", content_text, re.I
+        )
+        balance = match.group(1).strip() if match else ""
+
+    links = _newapi_links(payload)
+    url = _validate_url(links[0], "url") if links else None
+
+    is_subscription = "订阅" in title or "subscription" in title.lower()
+    headline = f"当前剩余额度 {balance}" if balance else _newapi_text(payload.get("content"), 200)
+    if not headline:
+        headline = title or "余额不足"
+    if not title:
+        title = "余额提醒"
+
+    site = ""
+    if url:
+        site = urlsplit(url).netloc.replace("www.", "", 1)
+    if not site:
+        site = source.source_id
+
+    raw_ts = payload.get("timestamp")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0:
+        occurred_at = format_iso_datetime(datetime.fromtimestamp(raw_ts, UTC))
+        window = int(raw_ts) // NEWAPI_ALERT_WINDOW_SECONDS
+    else:
+        occurred_at = format_iso_datetime(clock.now())
+        window = int(clock.now().timestamp()) // NEWAPI_ALERT_WINDOW_SECONDS
+
+    meta: dict[str, Any] = {
+        "site": site,
+        "kind": "订阅额度" if is_subscription else "额度",
+        "balance": balance or "-",
+        "notify_type": notify_type,
+    }
+
+    return NormalizedEvent(
+        source_id=source.source_id,
+        event_key=f"newapi:{source.source_id}:{notify_type}:{window}",
+        event_type=event_type,
+        environment="prod",
+        severity="warning",
+        title=title,
+        summary=_clean_single_line(headline, 500),
+        occurred_at=occurred_at,
+        url=url,
+        meta=meta,
+    )

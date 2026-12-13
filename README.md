@@ -20,6 +20,7 @@
    - 来源使用 `Authorization: Bearer <token>` 或 `X-Source-Token` 认证，按 `allowed_event_types` / `allowed_monitors` 隔离权限，业务项目不接触钉钉凭据。
    - 严格拒绝携带 `body`、`raw_log`、`otp`、`password`、`cookie` 等敏感字段或超大请求体（64KB 上限）。
    - DSM 这类只能发自己模板体的来源走 `POST /api/v1/dsm`：JSON 与纯文本都收，按告警正文哈希去重，出 `service.dsm_alert` 卡片（`{"text":"@@TEXT@@"}` 即 DSM 自定义 Webhook 的默认主体）。
+   - new-api 类中转站（如 routek.ai）的额度提醒走 `POST /api/v1/newapi/<source_id>`：鉴权用站点自己的 Webhook Secret 验 `X-Webhook-Signature`（hex HMAC-SHA256，Worker 模式另带 `Authorization: Bearer <secret>`），密钥不进 URL；只认 `quota_exceed`，出 `service.balance_low` 橙卡（站点 / 余额 / 类型 / 时间 + 去充值按钮），按 `source_id + 类型` 30 分钟冷却去重，`values` 缺失或旧版 `{{value}}` 残留时从 `content` 兜底。
 4. **先持久化再投递与钉钉适配**
    - 所有事件与渲染后的钉钉报文先写入 SQLite WAL（仅保留 `events`、`deliveries`、`delivery_attempts`、`monitors`、`card_states` 运维高频状态），再由后台 worker 按 18 条/分钟滑窗限流投递。
    - 区分可重试错误（网络异常、HTTP 5xx/429、钉钉 `errcode` `130101`/`-1`/`88`）与永久业务错误（如 `310000` 签名/关键词不匹配、`300001` token 无效）。
@@ -114,7 +115,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 
 1. **准备配置（不进 Git）**
    - 复制 [config/sources.example.json](config/sources.example.json) 为 `config/sources.json`，补全 `polumix`、`Synconym` 的真实 `site_url`（未填时消息只显示运行记录链接）。
-   - 复制 [.env.example](.env.example) 为生产环境文件，生成独立随机密钥填入 `GITHUB_WEBHOOK_SECRET`、`SOURCE_TOKEN_WINDOWS_BACKUP`、`SOURCE_TOKEN_XLUMI_APPS`、`ADMIN_TOKEN`。
+   - 复制 [.env.example](.env.example) 为生产环境文件，生成独立随机密钥填入 `GITHUB_WEBHOOK_SECRET`、`SOURCE_TOKEN_WINDOWS_BACKUP`、`SOURCE_TOKEN_XLUMI_APPS`、`ADMIN_TOKEN`、`NEWAPI_ROUTEK_WEBHOOK_SECRET`。
 2. **创建钉钉个人告警群与自定义机器人（需确认）**
    - 安全设置选**加签**，将 Webhook URL 与 `SEC...` 填入生产 env（切勿进代码或聊天记录），将 `DINGTALK_MODE=webhook`。
    - 先发一条模拟测试事件，验证群内收到且区分普通消息与 `@`，并在 Windows、Android、iPhone 三端核对弹窗与免打扰设置。

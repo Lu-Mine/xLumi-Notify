@@ -223,6 +223,43 @@ class NotifyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, resp)
             return
 
+        if route.startswith("/api/v1/newapi/"):
+            source_id = route[len("/api/v1/newapi/") :].strip("/")
+            if not source_id or "/" in source_id:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            raw_body = self._read_body(MAX_EVENT_BODY_BYTES)
+            if raw_body is None:
+                return
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            try:
+                status_code, resp = self.server.engine.handle_newapi_alert(
+                    headers=headers,
+                    raw_body=raw_body,
+                    source_id=source_id,
+                    payload=payload,
+                )
+            except AuthError as exc:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized", "detail": str(exc)})
+                return
+            except ForbiddenError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "detail": str(exc)})
+                return
+            except ValidationError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)})
+                return
+            except Exception:
+                logger.exception("Unexpected error in /api/v1/newapi")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal_error"})
+                return
+
+            self._send_json(status_code, resp)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
 
