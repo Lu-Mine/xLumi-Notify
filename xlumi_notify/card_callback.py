@@ -9,7 +9,14 @@ import json
 import re
 from typing import Any
 
-from .dingtalk import build_card_context, render_card_layout
+from .dingtalk import (
+    DETAIL_VALUE_VISIBLE_COLUMNS,
+    GRID_VALUE_VISIBLE_COLUMNS,
+    HEADLINE_VISIBLE_COLUMNS,
+    build_card_context,
+    display_columns,
+    render_card_layout,
+)
 from .models import NormalizedEvent
 
 
@@ -76,36 +83,42 @@ def event_from_row(event_row: dict[str, Any]) -> NormalizedEvent:
     )
 
 
-def build_full_card_fields(
+def build_expanded_detail_text(
     event_row: dict[str, Any] | None,
     *,
     tz_offset_hours: int = 8,
-) -> dict[str, str]:
-    """CardParamMap overrides that show the card's own fields in full, in place.
+) -> str:
+    """Text for the card's detail box: only the parts the face had to clip.
 
-    The face truncates headline (240), each grid value (80) and the detail value
-    (160). On expand we push the untruncated values back into the *same* fields
-    the face renders, so the card grows in place — no separate grey detail block.
-    Rebuilding the registered layout keeps expansion and face in lockstep.
+    The template clamps the headline to two lines and each info value to one
+    line, so overwriting those fields never reveals more. The detail box is the
+    template's own overflow area; putting just the clipped text there avoids the
+    old duplicate block (summary/source/time/event key again).
     """
     if event_row is None:
-        return {}
+        return ""
 
     event = event_from_row(event_row)
     ctx = build_card_context(event, tz_offset_hours=tz_offset_hours)
     _matched_key, layout = render_card_layout(event, ctx=ctx)
 
-    fields: dict[str, str] = {"headline": (layout.headline or event.summary or "").strip()}
+    lines: list[str] = []
+    headline = (layout.headline or event.summary or "").strip()
+    if display_columns(headline) > HEADLINE_VISIBLE_COLUMNS:
+        lines.append(headline)
+
     grid = list(layout.grid_items)
     while len(grid) < 4:
         grid.append(("", "", ""))
-    for idx, (_icon, key, value) in enumerate(grid[:4], start=1):
-        fields[f"k{idx}"] = key
-        fields[f"v{idx}"] = value
+    for _icon, key, value in grid[:4]:
+        if key and value and display_columns(value) > GRID_VALUE_VISIBLE_COLUMNS:
+            lines.append(f"{key}：{value}")
+
     _icon, key, value = layout.detail_item
-    fields["k5"] = key
-    fields["v5"] = value
-    return fields
+    if key and value and display_columns(value) > DETAIL_VALUE_VISIBLE_COLUMNS:
+        lines.append(f"{key}：{value}")
+
+    return "\n".join(lines)[:1500]
 
 
 def build_card_callback_response(
@@ -113,29 +126,24 @@ def build_card_callback_response(
     card_template_id: str,
     out_track_id: str,
     expanded: bool,
-    full_fields: dict[str, str] | None = None,
+    expanded_detail: str = "",
     base_card_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the DingTalk callback response, expanding fields in place on the card.
+    """Build the DingTalk callback response, toggling the card's detail box.
 
-    On expand, overwrite headline/v1..v5 with the untruncated values so the
-    original card grows in place; on collapse, the base (truncated) card params
-    are kept. No separate grey detail block is used.
+    The face keeps its compact (clipped) fields; expanding fills the template's
+    detail box with only the text the face cannot show. Collapsing empties it and
+    restores the base card's own expand-button state.
     """
     merged: dict[str, Any] = {}
     if isinstance(base_card_params, dict):
         merged.update(base_card_params)
-    if expanded and full_fields:
-        merged.update(full_fields)
-    # Never open the template's separate grey detail region: expansion happens
-    # in place via the headline/v fields above.
-    merged["detail_expanded"] = "false"
-    merged["detail_body"] = ""
-    if expanded:
+    show_detail = bool(expanded and expanded_detail)
+    merged["detail_expanded"] = "true" if show_detail else "false"
+    merged["detail_body"] = expanded_detail if show_detail else ""
+    if show_detail:
         merged["expand_btn_text"] = "收起全文"
     else:
-        # Restore the face's own button state: cards with no truncated field
-        # never show an expand button in the first place.
         base_text = ""
         if isinstance(base_card_params, dict):
             base_text = str(base_card_params.get("expand_btn_text") or "")

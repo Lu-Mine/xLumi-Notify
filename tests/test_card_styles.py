@@ -222,6 +222,66 @@ class TestCardTypeStyles(unittest.TestCase):
                                  meta={"project_id": "etscaper", "task_id": "sync-2"}))
         self.assertEqual(long_card["expand_btn_text"], "展开全文")
 
+    def test_expand_matches_what_the_card_face_can_show(self) -> None:
+        # 89 个汉字的积分到期摘要：卡片正面只放两行，必须给展开按钮。
+        expiry = _card(
+            _event(
+                "wb2api.expiry_soon",
+                summary="7 天内到期 1427 分（最近 2026-12-20）：192****4079 262 分、"
+                "192****2479 287 分、192****4184 287 分 等 5 个号",
+                meta={
+                    "project_id": "infra",
+                    "total": 1427,
+                    "nearest": "2026-12-20",
+                    "window_days": 7,
+                    "accounts": "192****4079 262 分、192****2479 287 分、192****4184 287 分 等 5 个号",
+                },
+            )
+        )
+        self.assertEqual(expiry["expand_btn_text"], "展开全文")
+
+        # 88 个字符的英文 commit 标题同样超出一行两行。
+        deploy = _card(
+            _event(
+                "deploy.succeeded",
+                summary="fix(shares): track sticky sections across all handbook tabs and keep title sizes fixed",
+                url="https://xlumi.cn",
+                secondary_url="https://github.com/Lu-Mine/xLumi/actions/runs/1",
+                meta={
+                    "repo": "Lu-Mine/xLumi",
+                    "display_name": "xLumi",
+                    "branch": "main",
+                    "commit_message": "fix(shares): track sticky sections across all handbook tabs and keep title sizes fixed",
+                    "commit_sha": "f3c160b",
+                    "duration_seconds": 139,
+                    "actor": "Lu-Mine",
+                },
+            )
+        )
+        self.assertEqual(deploy["expand_btn_text"], "展开全文")
+
+        # 一行放得下的探活结果不显示展开。
+        healthy = _card(
+            _event("monitor.recovered", summary="HTTP 200 service=etscaper (71ms)", url="https://ets.xlumi.cn")
+        )
+        self.assertEqual(healthy["expand_btn_text"], "")
+
+        # 60 个字符的账号列表超出单行字段宽度。
+        low = _card(
+            _event(
+                "wb2api.credits_low",
+                summary="1 个账号低于阈值",
+                meta={
+                    "project_id": "infra",
+                    "count": 1,
+                    "threshold": 100,
+                    "accounts": "192****4079 262 分、192****2479 287 分、192****4184 287 分 等 5 个号",
+                    "total_credits": 1276,
+                },
+            )
+        )
+        self.assertEqual(low["expand_btn_text"], "展开全文")
+
     def test_longest_prefix_wins_over_family_prefix(self) -> None:
         # Registered exact keys plus family fallbacks must resolve by longest prefix.
         self.assertEqual(resolve_type_style("service.cert_expiring")[0], "service.cert_expiring")

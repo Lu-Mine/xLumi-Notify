@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 import threading
 from typing import Any, Callable, Protocol
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1009,11 +1010,28 @@ def _lucide_btn(icon_key: str, *, primary: bool, base_url: str = DEFAULT_ICON_BA
     )
 
 
-# Card-face truncation limits. A field longer than its limit is "expandable":
-# expansion pushes the full value back into that same field, in place.
+# Card-face data caps. These only bound the payload itself; the face clips
+# visually far sooner (see the column budgets below).
 HEADLINE_LIMIT = 240
 GRID_VALUE_LIMIT = 80
 DETAIL_VALUE_LIMIT = 160
+
+# What the v5 template actually shows before the client ellipsizes: the headline
+# is a two-line text, every info value a single-line one. Measured in display
+# columns (CJK/full-width/emoji = 2, Latin = 1) at the card's fixed width.
+HEADLINE_VISIBLE_COLUMNS = 56
+GRID_VALUE_VISIBLE_COLUMNS = 21
+DETAIL_VALUE_VISIBLE_COLUMNS = 21
+
+
+def display_columns(text: str) -> int:
+    """Approximate rendered width in columns for a single-line measurement."""
+    columns = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        columns += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return columns
 
 
 def _card_has_more(
@@ -1021,13 +1039,13 @@ def _card_has_more(
     grid_items: list[tuple[str, str, str]],
     detail_value: str,
 ) -> bool:
-    """True when any card field is truncated and worth an in-place expand."""
-    if len(headline) > HEADLINE_LIMIT:
+    """True when the face clips a field, so the expand toggle must be offered."""
+    if display_columns(headline) > HEADLINE_VISIBLE_COLUMNS:
         return True
     for _icon, _key, value in grid_items[:4]:
-        if len(value) > GRID_VALUE_LIMIT:
+        if display_columns(value) > GRID_VALUE_VISIBLE_COLUMNS:
             return True
-    return len(detail_value) > DETAIL_VALUE_LIMIT
+    return display_columns(detail_value) > DETAIL_VALUE_VISIBLE_COLUMNS
 
 
 def render_card_params(

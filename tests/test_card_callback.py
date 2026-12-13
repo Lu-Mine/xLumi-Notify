@@ -10,7 +10,7 @@ import urllib.request
 
 from xlumi_notify.card_callback import (
     build_card_callback_response,
-    build_full_card_fields,
+    build_expanded_detail_text,
     compute_card_callback_signature,
     parse_out_track_id,
     verify_card_callback_signature,
@@ -114,18 +114,17 @@ class TestCardCallback(unittest.TestCase):
             "content": json.dumps({"cardPrivateData": {"actionIds": ["toggle_detail"]}}),
         }
 
-        # First click -> the SAME card fields are overwritten with full text,
-        # no separate grey detail block is opened.
+        # First click -> the template's detail box opens with the clipped text.
         code1, resp1 = self._post("/card/callback", cb_body, headers=cb_headers)
         self.assertEqual(code1, 200)
         self.assertEqual(resp1["cardTemplateId"], "tpl-test.schema")
         self.assertEqual(resp1["outTrackId"], out_track)
         pm1 = resp1["cardData"]["cardParamMap"]
-        self.assertEqual(pm1["detail_expanded"], "false")
-        self.assertEqual(pm1["detail_body"], "")
+        self.assertEqual(pm1["detail_expanded"], "true")
+        self.assertIn("待审内容很长", pm1["detail_body"])
+        self.assertIn("Polumix 收到 3 条待审题目", pm1["detail_body"])
         self.assertEqual(pm1["expand_btn_text"], "收起全文")
-        self.assertTrue(pm1["headline"].startswith("Polumix 收到 3 条待审题目"))
-        self.assertIn("待审内容很长", pm1["headline"])
+        self.assertEqual(pm1["headline"], pm1["headline"][:240])
         self.assertEqual(pm1["k1"], "状态")
         self.assertEqual(pm1["v1"], "待审")
         self.assertEqual(pm1["k4"], "数量")
@@ -141,13 +140,13 @@ class TestCardCallback(unittest.TestCase):
         self.assertEqual(pm2["detail_body"], "")
 
 
-class TestExpandedOverwritesFieldsInPlace(unittest.TestCase):
-    """展开的契约：把被截断的字段就地还原成全文，不弹第二个灰色详情块。"""
+class TestExpandedDetailText(unittest.TestCase):
+    """展开的契约：只把正面放不下的文本放进模板自带的详情框，不改动正面字段。"""
 
-    def test_truncated_headline_and_grid_values_are_shown_in_full(self) -> None:
-        long_summary = "同步 " + "甲" * 300 + "，OCR 校验全部通过"
-        long_target = "LumiNAS:/backups/" + "乙" * 100
-        long_snapshot = "snap-" + "丙" * 100
+    def test_only_clipped_fields_are_repeated_in_the_detail_box(self) -> None:
+        long_summary = "同步 " + "甲" * 60 + "，OCR 校验全部通过"
+        long_target = "LumiNAS:/backups/" + "乙" * 30
+        short_snapshot = "snap-1"
         row = {
             "source_id": "etscaper",
             "event_key": "backup-1",
@@ -160,24 +159,37 @@ class TestExpandedOverwritesFieldsInPlace(unittest.TestCase):
             "url": None,
             "secondary_url": None,
             "meta_json": json.dumps(
-                {"target": long_target, "snapshot_id": long_snapshot, "size_bytes": 1572864}
+                {"target": long_target, "snapshot_id": short_snapshot, "size_bytes": 1572864}
             ),
             "monitor_id": None,
         }
-        fields = build_full_card_fields(row)
-        # 正面 headline 只留 240 字、grid value 只留 80 字；展开必须把完整值
-        # 放回同名字段，卡片就地变长，不产生第二个灰块。
-        self.assertEqual(fields["headline"], long_summary)
-        self.assertEqual(fields["v2"], long_snapshot)
-        self.assertEqual(fields["k2"], "快照")
-        self.assertEqual(fields["v4"], long_target)
-        self.assertEqual(fields["k4"], "目标")
-        self.assertNotIn("snapshot_id", json.dumps(fields, ensure_ascii=False))
-        self.assertNotIn("事件键", json.dumps(fields, ensure_ascii=False))
-        self.assertNotIn("detail_body", fields)
+        detail = build_expanded_detail_text(row)
+        # 摘要超过两行、目标超过一行 -> 详情框给出全文；短值不重复。
+        self.assertIn(long_summary, detail)
+        self.assertIn(f"目标：{long_target}", detail)
+        self.assertNotIn(short_snapshot, detail)
+        self.assertNotIn("事件键", detail)
+        self.assertNotIn("snapshot_id", detail)
 
-    def test_missing_event_returns_no_overrides(self) -> None:
-        self.assertEqual(build_full_card_fields(None), {})
+    def test_nothing_clipped_returns_empty_detail(self) -> None:
+        row = {
+            "source_id": "etscaper",
+            "event_key": "backup-2",
+            "event_type": "backup.succeeded",
+            "environment": "prod",
+            "severity": "info",
+            "title": "ETScaper 试卷同步",
+            "summary": "同步 3 份试卷，全部通过",
+            "occurred_at": "2026-12-07T10:00:00Z",
+            "url": None,
+            "secondary_url": None,
+            "meta_json": json.dumps({"target": "NAS:/backups", "snapshot_id": "snap-2"}),
+            "monitor_id": None,
+        }
+        self.assertEqual(build_expanded_detail_text(row), "")
+
+    def test_missing_event_returns_empty_detail(self) -> None:
+        self.assertEqual(build_expanded_detail_text(None), "")
 
     def test_collapse_restores_no_expand_button_when_card_has_nothing_to_expand(self) -> None:
         base = {"headline": "短摘要", "expand_btn_text": ""}
@@ -188,6 +200,7 @@ class TestExpandedOverwritesFieldsInPlace(unittest.TestCase):
         pm = resp["cardData"]["cardParamMap"]
         self.assertEqual(pm["expand_btn_text"], "")
         self.assertEqual(pm["detail_body"], "")
+        self.assertEqual(pm["detail_expanded"], "false")
 
 
 if __name__ == "__main__":
